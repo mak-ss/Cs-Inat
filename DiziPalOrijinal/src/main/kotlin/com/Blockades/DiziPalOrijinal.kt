@@ -1,6 +1,8 @@
 package com.Blockades
+
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.Jsoup
 import java.net.URLEncoder
@@ -30,7 +32,6 @@ class DiziPalOrijinal : MainAPI() {
         val document = app.get(url).document
         val items = mutableListOf<SearchResponse>()
 
-        // HTML içerisindeki afiş kartlarını (a.tc, a.pst, a.fimg) ayrıştır
         document.select("a.tc, a.pst, a.fimg, .ec a.ecl").forEach { element ->
             val href = fixUrlNull(element.attr("href")) ?: return@forEach
             val title = element.attr("aria-label").substringBefore(",").trim()
@@ -56,7 +57,6 @@ class DiziPalOrijinal : MainAPI() {
             }
         }
 
-        // Eğer ana sayfa ise Next.js script verisinden "trendBy" veya "epsBy" verilerini yedek olarak çek
         if (items.isEmpty()) {
             val html = document.html()
             val regex = Regex("""\"t\":\"([^\"]+)\",\"href\":\"(\/(?:dizi|film)\/[^\"]+)\",\"img\":\"([^\"]+)\"""")
@@ -111,13 +111,15 @@ class DiziPalOrijinal : MainAPI() {
         val html = document.html()
 
         val title = document.selectFirst("h1#ds-h, h1")?.text()?.trim() ?: return null
-        val poster = fixUrlNull(document.selectFirst(".hc1 img, meta[property='og:image']")?.attr("src")
-            ?: document.selectFirst("meta[property='og:image']")?.attr("content"))
+        val poster = fixUrlNull(
+            document.selectFirst(".hc1 img, meta[property='og:image']")?.attr("src")
+                ?: document.selectFirst("meta[property='og:image']")?.attr("content")
+        )
         val description = document.selectFirst(".hc5 p, meta[name='description']")?.text()?.trim()
             ?: document.selectFirst("meta[name='description']")?.attr("content")
 
         val year = document.selectFirst(".hc2 span")?.text()?.trim()?.toIntOrNull()
-        val rating = document.selectFirst("a[href*='imdb.com'] span:nth-child(2)")?.text()?.toRatingInt()
+        val scoreVal = document.selectFirst("a[href*='imdb.com'] span:nth-child(2)")?.text()?.trim()
         val tags = document.select("dl.abg a[href*='/kategori/']").map { it.text().trim() }
 
         val actors = document.select("dl.abg a[href*='/oyuncu/'], dl.abg a[href*='/arama-yap?s=']").map {
@@ -136,8 +138,6 @@ class DiziPalOrijinal : MainAPI() {
         if (url.contains("/dizi/")) {
             val episodes = mutableListOf<Episode>()
 
-            // Next.js JSON payload içerisinden sezon ve bölüm listesini ayıkla
-            // Yapı: "seasons":[{"id":...,"no":1,"label":"1. sezon",...,"episodes":[{"id":...,"n":1,"title":"...","date":"...","href":"..."}]}]
             val seasonsJsonRegex = Regex("""\"seasons\":(\[\{.*?\}\]),\"(?:prev|initialSeason)\"""")
             val match = seasonsJsonRegex.find(html)
 
@@ -158,7 +158,6 @@ class DiziPalOrijinal : MainAPI() {
                 }
             }
 
-            // Yedek yöntem: JSON-LD (application/ld+json) içerisinden bölümleri çek
             if (episodes.isEmpty()) {
                 document.select("script[type='application/ld+json']").forEach { script ->
                     val jsonText = script.data()
@@ -185,7 +184,7 @@ class DiziPalOrijinal : MainAPI() {
                 this.year = year
                 this.plot = description
                 this.tags = tags
-                this.rating = rating
+                this.score = Score.from10(scoreVal)
                 addActors(actors)
                 this.recommendations = recommendations
             }
@@ -195,7 +194,7 @@ class DiziPalOrijinal : MainAPI() {
                 this.year = year
                 this.plot = description
                 this.tags = tags
-                this.rating = rating
+                this.score = Score.from10(scoreVal)
                 addActors(actors)
                 this.recommendations = recommendations
             }
@@ -211,8 +210,6 @@ class DiziPalOrijinal : MainAPI() {
         val response = app.get(data)
         val html = response.text
 
-        // 1. Sayfadaki tüm kaynak seçeneklerini (Dublaj / Altyazı) tespit et
-        // Örn: ?player=ccd462c67e640b5cc3fc1df666df49f9
         val playerLinks = mutableListOf(data)
         val altSourceRegex = Regex("""\"href\":\"(\/dizi\/[^\"]+\?player=[a-f0-9]+)\"""")
         altSourceRegex.findAll(html).forEach {
@@ -222,8 +219,6 @@ class DiziPalOrijinal : MainAPI() {
         for (pageUrl in playerLinks.distinct()) {
             val pageHtml = if (pageUrl == data) html else app.get(pageUrl).text
 
-            // Şifreli player verisini (enc & k) yakala
-            // Not: Site CryptoJS AES (ciphertext, iv, salt) ve 'k' anahtarı ile iframe URL'sini çözüyor.
             val encRegex = Regex("""\"enc\":\{\"ciphertext\":\"([^\"]+)\",\"iv\":\"([^\"]+)\",\"salt\":\"([^\"]+)\"\},\"k\":\"([^\"]+)\"""")
             val encMatch = encRegex.find(pageHtml)
 
@@ -235,7 +230,6 @@ class DiziPalOrijinal : MainAPI() {
                 }
             }
 
-            // Doğrudan iframe src varsa onu da dene
             val iframeSrc = Jsoup.parse(pageHtml).selectFirst("iframe[data-player-frame]")?.attr("src")
             if (!iframeSrc.isNullOrBlank()) {
                 loadExtractor(fixUrl(iframeSrc), pageUrl, subtitleCallback, callback)
@@ -245,16 +239,12 @@ class DiziPalOrijinal : MainAPI() {
         return true
     }
 
-    /**
-     * Next.js player objesindeki OpenSSL/CryptoJS AES şifreli iframe bağlantısını çözer.
-     */
     private fun decryptDizipalPlayer(ciphertextB64: String, ivHex: String, saltHex: String, passphrase: String): String? {
         return try {
             val salt = saltHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
             val iv = ivHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
             val cipherBytes = android.util.Base64.decode(ciphertextB64, android.util.Base64.DEFAULT)
 
-            // EVP_BytesToKey (MD5) ile 32-byte Key türetme
             val md5 = java.security.MessageDigest.getInstance("MD5")
             var derived = ByteArray(0)
             var block = ByteArray(0)
@@ -272,14 +262,12 @@ class DiziPalOrijinal : MainAPI() {
             cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secretKey, javax.crypto.spec.IvParameterSpec(iv))
 
             val decrypted = String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-            // Çözülen metin doğrudan URL veya JSON içinde URL olabilir
             Regex("""https?:\/\/[^\s\"']+""").find(decrypted)?.value ?: decrypted.trim('"')
         } catch (e: Exception) {
             null
         }
     }
 
-    // --- Veri Modelleri ---
     data class DizipalSeason(
         @JsonProperty("no") val no: Int,
         @JsonProperty("label") val label: String?,
