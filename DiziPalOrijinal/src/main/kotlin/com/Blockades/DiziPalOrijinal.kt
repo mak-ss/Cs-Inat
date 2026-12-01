@@ -57,6 +57,9 @@ class DiziPalOrijinal : MainAPI() {
         "${mainUrl}/trendler"                    to "Trendler"
     )
 
+    // ===================================================================
+    //  ANA SAYFA
+    // ===================================================================
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = if (page > 1) {
             if (request.data.contains("?")) "${request.data}&page=$page" else "${request.data}?page=$page"
@@ -149,6 +152,9 @@ class DiziPalOrijinal : MainAPI() {
         }
     }
 
+    // ===================================================================
+    //  ARAMA
+    // ===================================================================
     override suspend fun search(query: String): List<SearchResponse> {
         return try {
             val jsonPayload = jacksonObjectMapper().writeValueAsString(
@@ -181,6 +187,9 @@ class DiziPalOrijinal : MainAPI() {
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
+    // ===================================================================
+    //  LOAD (Dizi / Film detayları)
+    // ===================================================================
     override suspend fun load(url: String): LoadResponse? {
         Log.d("DiziPal", "--> load() URL: $url")
         val document = EngelAsici.http.get(url, interceptor = interceptor, headers = getHeaders(mainUrl)).document
@@ -322,7 +331,10 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     // ===================================================================
-    //  LOAD LINKS — İKİ AŞAMALI: Bölüm sayfası → iframe → NP_CONFIG
+    //  LOAD LINKS — 3 AŞAMALI
+    //  1) Bölüm sayfasında NP_CONFIG ara
+    //  2) Bölüm sayfasında iframe ara → oynatıcı → NP_CONFIG
+    //  3) WebView ile iframe'i yakala → oynatıcı → NP_CONFIG
     // ===================================================================
     override suspend fun loadLinks(
         data: String,
@@ -340,17 +352,29 @@ class DiziPalOrijinal : MainAPI() {
         Log.d("DiziPal", "Bölüm HTML'de NP_CONFIG var mı: ${html.contains("NP_CONFIG")}")
         Log.d("DiziPal", "Bölüm HTML'de iframe var mı: ${html.contains("<iframe")}")
 
-        // 2. Doğrudan NP_CONFIG var mı? (bazen bölüm sayfası doğrudan oynatıcı olabilir)
+        // 2. Doğrudan NP_CONFIG var mı?
         var config = extractNpConfig(html)
+        var playerHtml: String? = null
 
-        // 3. Yoksa bölüm sayfasından iframe URL'ini çıkar
         if (config == null) {
+            // 3. Bölüm sayfasında iframe ara
             val doc = Jsoup.parse(html)
-            val iframeSrc = doc.selectFirst("iframe")?.attr("src")
+            var iframeSrc = doc.selectFirst("iframe")?.attr("src")
                 ?: doc.selectFirst("iframe[data-src]")?.attr("data-src")
 
+            // 4. iframe yoksa WebView ile yakala
             if (iframeSrc.isNullOrBlank()) {
-                Log.e("DiziPal", "--> Bölüm sayfasında iframe de yok! Legacy deneniyor...")
+                Log.e("DiziPal", "--> Bölüm sayfasında iframe yok! WebView ile deneniyor...")
+                iframeSrc = try {
+                    WebViewIframeYakalayici.yakala(data)
+                } catch (e: Exception) {
+                    Log.e("DiziPal", "WebView hatası: ${e.message}")
+                    null
+                }
+            }
+
+            if (iframeSrc.isNullOrBlank()) {
+                Log.e("DiziPal", "--> WebView de iframe bulamadı! Legacy deneniyor...")
                 return loadLinksLegacy(html, data, subtitleCallback, callback)
             }
 
@@ -359,9 +383,9 @@ class DiziPalOrijinal : MainAPI() {
             else if (playerUrl.startsWith("://")) playerUrl = "https$playerUrl"
             else if (!playerUrl.startsWith("http")) playerUrl = "https://$playerUrl"
 
-            Log.d("DiziPal", "--> Iframe URL: $playerUrl")
+            Log.d("DiziPal", "--> Iframe/Oynatıcı URL: $playerUrl")
 
-            // 4. Oynatıcı sayfasını al
+            // 5. Oynatıcı sayfasını al
             val playerResponse = EngelAsici.http.get(
                 playerUrl,
                 interceptor = interceptor,
@@ -371,7 +395,7 @@ class DiziPalOrijinal : MainAPI() {
                     "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
                 )
             )
-            val playerHtml = playerResponse.text
+            playerHtml = playerResponse.text
             Log.d("DiziPal", "Oynatıcı HTML uzunluğu: ${playerHtml.length}")
             Log.d("DiziPal", "Oynatıcı HTML'de NP_CONFIG var mı: ${playerHtml.contains("NP_CONFIG")}")
 
@@ -383,7 +407,7 @@ class DiziPalOrijinal : MainAPI() {
             }
         }
 
-        // 5. Altyazılar
+        // 6. Altyazılar
         config.optJSONArray("subtitles")?.let { subs ->
             for (i in 0 until subs.length()) {
                 val sub = subs.optJSONObject(i) ?: continue
@@ -396,7 +420,7 @@ class DiziPalOrijinal : MainAPI() {
             }
         }
 
-        // 6. Video kaynakları
+        // 7. Video kaynakları
         val sources = config.optJSONArray("sources")
         if (sources == null || sources.length() == 0) {
             Log.e("DiziPal", "--> sources boş!")
@@ -436,7 +460,6 @@ class DiziPalOrijinal : MainAPI() {
 
     /** window.NP_CONFIG = { ... }; içindeki JSON objesini süslü parantez eşleşmesiyle çıkarır */
     private fun extractNpConfig(html: String): JSONObject? {
-        // Hem window.NP_CONFIG hem window["NP_CONFIG"] formatlarını dene
         val markers = listOf("window.NP_CONFIG", "window[\"NP_CONFIG\"]", "NP_CONFIG")
         var start = -1
         for (m in markers) {
@@ -470,7 +493,7 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     // ===================================================================
-    //  ESKİ YÖNTEM (Fallback) — ciphertext/iv/salt varsa
+    //  ESKİ YÖNTEM (Fallback)
     // ===================================================================
     private suspend fun loadLinksLegacy(
         html: String,
