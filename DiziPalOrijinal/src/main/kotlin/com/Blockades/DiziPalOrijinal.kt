@@ -48,6 +48,12 @@ class DiziPalOrijinal : MainAPI() {
         "${mainUrl}/kategori/belgesel"        to "Belgesel",
     )
 
+    // [DIAG] Adım sayacı — her loadLinks çağrısında artar, logları ayırt etmek için
+    private var diagAdim = 0
+    private fun diag(adim: String, mesaj: String) {
+        Log.e("DZP-DIAG", "[$diagAdim] $adim » $mesaj")
+    }
+
     private var dogrulamaCerezleri: Map<String, String> = emptyMap()
     private var sonDogrulama       = 0L
     private var dogrulamaBasarili  = false
@@ -83,7 +89,7 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     // ---------------------------------------------------------------------
-    // Çerez okuma
+    // Çerez okuma + [DIAG] çerez dökümü
     // ---------------------------------------------------------------------
     private fun tarayiciCerezleri(hedefUrl: String = mainUrl): Map<String, String> = runCatching {
         val cm = CookieManager.getInstance()
@@ -94,31 +100,48 @@ class DiziPalOrijinal : MainAPI() {
         }.toMap()
     }.getOrDefault(emptyMap())
 
+    // [DIAG] Çerezlerin kritik olanlarını logla (değerleri maskele)
+    private fun diagCerezler(etiket: String, cerezler: Map<String, String>) {
+        val kritik = listOf("cf_clearance", "__cf_bm", "PHPSESSID", "XSRF-TOKEN", "laravel_session")
+        val bulunan = kritik.filter { cerezler.containsKey(it) }
+        diag("ÇEREZ/$etiket", "toplam=${cerezler.size} kritik=${bulunan.ifEmpty { listOf("YOK") }}")
+    }
+
     // ---------------------------------------------------------------------
-    // Doğrulama (force parametreli) — engel sayfasından kaçınmak için
-    // doğrulama URL'si olarak gerçek hedef sayfayı kullan
+    // Doğrulama
     // ---------------------------------------------------------------------
     private suspend fun dogrula(url: String, force: Boolean = false): Boolean = dogrulamaKilidi.withLock {
         if (!force && System.currentTimeMillis() - sonDogrulama < 45_000L && dogrulamaBasarili) {
+            diag("DOĞRULAMA", "önbellekten atlandı (45sn içinde)")
             return@withLock true
         }
 
-        // Önce WebView ile hedef sayfayı aç, cf_clearance'nın yazılmasını bekle
-        runCatching {
+        diag("DOĞRULAMA", "başladı url=$url force=$force")
+
+        // [DIAG] WebView öncesi çerez durumu
+        diagCerezler("öncesi", tarayiciCerezleri(url) + tarayiciCerezleri(mainUrl))
+
+        val wvSonuc = runCatching {
             WebViewResolver(
                 interceptUrl = Regex("""(/ajax-player-config|\.m3u8|/cdn-cgi/challenge-platform/)"""),
                 userAgent    = USER_AGENT,
                 useOkhttp    = false,
                 timeout      = 30_000L
             ).resolveUsingWebView(url, referer = "${mainUrl}/")
-        }.onFailure { Log.w("DZP", "doğrulama » ${it.message}") }
+        }
+
+        wvSonuc.onFailure { diag("DOĞRULAMA", "WebView HATA » ${it.message}") }
+        wvSonuc.onSuccess { diag("DOĞRULAMA", "WebView OK » yakalanan=${it.first?.url}") }
 
         val cerezler = tarayiciCerezleri(url) + tarayiciCerezleri(mainUrl)
         if (cerezler.isNotEmpty()) dogrulamaCerezleri = cerezler
         sonDogrulama      = System.currentTimeMillis()
-        dogrulamaBasarili = cerezler.keys.any { it.contains("cf_clearance") } || cerezler.isNotEmpty()
+        dogrulamaBasarili = cerezler.isNotEmpty()
 
-        Log.d("DZP", "doğrulama sonucu » başarılı=$dogrulamaBasarili çerez=${cerezler.size}")
+        // [DIAG] WebView sonrası çerez durumu
+        diagCerezler("sonrası", cerezler)
+        diag("DOĞRULAMA", "sonuç başarılı=$dogrulamaBasarili çerez=${cerezler.size}")
+
         dogrulamaBasarili
     }
 
@@ -135,7 +158,7 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     // ---------------------------------------------------------------------
-    // Sayfa getir (otomatik retry'lı)
+    // Sayfa getir
     // ---------------------------------------------------------------------
     private suspend fun sayfaGetir(url: String, referer: String = "${mainUrl}/"): NiceResponse {
         if (dogrulamaCerezleri.isEmpty()) dogrulamaCerezleri = tarayiciCerezleri(url)
@@ -145,20 +168,23 @@ class DiziPalOrijinal : MainAPI() {
             "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
         )
 
+        diag("SAYFA", "GET $url (çerez=${dogrulamaCerezleri.size})")
         var yanit = app.get(url, referer = referer, headers = basliklar, cookies = dogrulamaCerezleri)
+        diag("SAYFA", "GET $url → kod=${yanit.code} engel=${yanit.document.engelSayfasi()}")
 
         if (yanit.document.engelSayfasi()) {
-            Log.d("DZP", "engel/doğrulama sayfası » $url ${yanit.document.engelDetay()}")
+            diag("SAYFA", "ENGEL » ${yanit.document.engelDetay()}")
             if (dogrula(url, force = true)) {
                 yanit = app.get(url, referer = referer, headers = basliklar, cookies = dogrulamaCerezleri)
                 dogrulamaBasarili = !yanit.document.engelSayfasi()
+                diag("SAYFA", "yeniden GET → kod=${yanit.code} engel=${yanit.document.engelSayfasi()}")
             }
         }
         return yanit
     }
 
     // ---------------------------------------------------------------------
-    // Ana sayfa
+    // Ana sayfa / arama / load — (değişiklik yok, özet)
     // ---------------------------------------------------------------------
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val sayfali = request.data.endsWith("/bolumler") ||
@@ -221,9 +247,6 @@ class DiziPalOrijinal : MainAPI() {
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
-    // ---------------------------------------------------------------------
-    // Load
-    // ---------------------------------------------------------------------
     override suspend fun load(url: String): LoadResponse? {
         if (url.contains("/film/")) {
             val document = sayfaGetir(url).document
@@ -318,7 +341,7 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     // ---------------------------------------------------------------------
-    // loadLinks — düzeltilmiş sürüm
+    // loadLinks — [DIAG] her adımda log
     // ---------------------------------------------------------------------
     override suspend fun loadLinks(
         data: String,
@@ -326,43 +349,51 @@ class DiziPalOrijinal : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        Log.e("DZP", "loadLinks başladı » $data")
+        diagAdim++
+        diag("LOADLINKS", "BAŞLADI » $data")
 
+        // ── ADIM 1: Sayfa getir ──────────────────────────────────────────
         var sayfa = sayfaGetir(data)
+        diag("ADIM1-SAYFA", "kod=${sayfa.code} url=${sayfa.url} engel=${sayfa.document.engelSayfasi()}")
 
-        // Engel sayfası işleme
+        // ── ADIM 2: Engel ise doğrula + tekrar dene ──────────────────────
         if (sayfa.document.engelSayfasi()) {
-            Log.e("DZP", "engel sayfası (1. deneme) » ${sayfa.document.engelDetay()}")
+            diag("ADIM2-ENGEL", "engel tespit » ${sayfa.document.engelDetay()}")
             sonDogrulama = 0L
             dogrulamaBasarili = false
-            dogrula(data, force = true)
+            val dogrulandi = dogrula(data, force = true)
+            diag("ADIM2-ENGEL", "doğrulama sonucu=$dogrulandi")
             sayfa = sayfaGetir(data)
+            diag("ADIM2-ENGEL", "tekrar GET → kod=${sayfa.code} engel=${sayfa.document.engelSayfasi()}")
 
             if (sayfa.document.engelSayfasi()) {
-                Log.e("DZP", "yeniden doğrulama sonrası hâlâ engelli » ${sayfa.document.engelDetay()}")
-                // WebView doğrudan yakalama, ancak yakalananın oynatıcı kaynağı olduğundan emin ol
+                diag("ADIM2-ENGEL", "HÂLÂ ENGEL » WebView yakalayıcıya geçiliyor")
                 val resolved = runCatching {
                     WebViewResolver(
-                        interceptUrl = Regex("""(\.m3u8|dplayer|nm\.php|embed-[a-z0-9]+\.html)"""),
+                        interceptUrl = Regex("""(\.m3u8|dplayer|nm\.php|embed-[a-z0-9]+\.html|master\.m3u8)"""),
                         userAgent    = USER_AGENT,
                         useOkhttp    = false,
                         timeout      = 30_000L
                     ).resolveUsingWebView(data, referer = "${mainUrl}/")
-                }.getOrNull()
+                }
+                resolved.onFailure { diag("ADIM2-ENGEL", "WebView HATA » ${it.message}") }
+                val yakalanan = resolved.getOrNull()?.first?.url?.toString()
+                diag("ADIM2-ENGEL", "WebView yakaladı » $yakalanan")
 
-                val yakalanan = resolved?.first?.url?.toString()
-                if (!yakalanan.isNullOrBlank() && !yakalanan.contains("ajax-player-config")) {
-                    Log.e("DZP", "WebView engel sayfasından yakaladı » $yakalanan")
+                if (!yakalanan.isNullOrBlank() &&
+                    !yakalanan.contains("ajax-player-config") &&
+                    !yakalanan.contains("/i?v=")
+                ) {
                     return handleResolved(yakalanan, data, subtitleCallback, callback)
                 }
-
+                diag("ADIM2-ENGEL", "WebView geçerli kaynak yakalayamadı → BAŞARISIZ")
                 dogrulamaUyarisi()
                 return false
             }
         }
 
+        // ── ADIM 3: HTML'den cfg token'larını bul ────────────────────────
         val document = sayfa.document
-
         val aktifOrigin = runCatching {
             val uri = URI(sayfa.url)
             "${uri.scheme}://${uri.host}"
@@ -373,14 +404,20 @@ class DiziPalOrijinal : MainAPI() {
         val initCfg   = Regex("""player_init\s+cfg=([A-Za-z0-9_\-]+)""").find(rawHtml)?.groupValues?.get(1)
         val cfgList   = listOfNotNull(dataCfg, initCfg).distinct()
 
+        diag("ADIM3-CFG", "dataCfg=${dataCfg?.take(30)} initCfg=${initCfg?.take(30)} toplam=${cfgList.size}")
+
         if (cfgList.isEmpty()) {
-            Log.e("DZP", "cfg bulunamadı! Title: ${document.title()}")
+            diag("ADIM3-CFG", "HATA: cfg bulunamadı! html boyut=${rawHtml.length}")
+            diag("ADIM3-CFG", "html başlangıç='${rawHtml.take(500)}'")
             // cfg yoksa doğrudan WebView dene
             return webViewFallback(sayfa.url, aktifOrigin, subtitleCallback, callback)
         }
 
+        // ── ADIM 4: POST /ajax-player-config ─────────────────────────────
         val csrfToken = document.selectFirst("meta[name=csrf-token]")?.attr("content").orEmpty()
         val tumCerezler = tarayiciCerezleri(sayfa.url) + dogrulamaCerezleri + sayfa.cookies
+        diagCerezler("POST-öncesi", tumCerezler)
+        diag("ADIM4-POST", "csrf=${csrfToken.take(20)}… çerez=${tumCerezler.size} origin=$aktifOrigin")
 
         val postHeaders = mutableMapOf(
             "X-Requested-With" to "XMLHttpRequest",
@@ -390,15 +427,14 @@ class DiziPalOrijinal : MainAPI() {
             "Accept" to "application/json, text/javascript, */*; q=0.01",
             "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
         )
-        if (csrfToken.isNotBlank()) {
-            postHeaders["X-CSRF-TOKEN"] = csrfToken
-        }
+        if (csrfToken.isNotBlank()) postHeaders["X-CSRF-TOKEN"] = csrfToken
 
         var video: String? = null
         var configType: String? = null
         var anySuccess = false
 
-        for (cfg in cfgList) {
+        for ((i, cfg) in cfgList.withIndex()) {
+            diag("ADIM4-POST", "cfg[$i] gönderiliyor » ${cfg.take(30)}…")
             val postYanit = runCatching {
                 app.post(
                     "${aktifOrigin}/ajax-player-config",
@@ -407,35 +443,50 @@ class DiziPalOrijinal : MainAPI() {
                     cookies = tumCerezler,
                     headers = postHeaders
                 )
-            }.getOrNull() ?: continue
+            }
+            postYanit.onFailure { diag("ADIM4-POST", "cfg[$i] HATA » ${it.message}") }
+            val yanit = postYanit.getOrNull() ?: continue
 
-            val rawJson = postYanit.text
-            Log.e("DZP", "ajax-player-config (${postYanit.code}) » ${rawJson.take(250)}")
+            val rawJson = yanit.text
+            diag("ADIM4-POST", "cfg[$i] kod=${yanit.code} yanıt='${rawJson.take(300)}'")
 
             val config = AppUtils.tryParseJson<PlayerConfig>(rawJson)
+            diag("ADIM4-POST", "cfg[$i] parse=${config != null} success=${config?.success} " +
+                    "config.v=${config?.config?.v?.take(40)} enc=${config?.enc != null} url=${config?.url?.take(40)} iframe=${config?.iframe?.take(40)}")
+
             if (config?.success == true) {
                 anySuccess = true
-                val cozulmus = config.enc?.let { coz(it) } ?: config.config?.v ?: config.url ?: config.iframe
+                val cozulmus = config.enc?.let {
+                    val c = coz(it)
+                    diag("ADIM4-POST", "cfg[$i] AES çözme ${if (c != null) "BAŞARILI" else "BAŞARISIZ"}")
+                    c
+                } ?: config.config?.v ?: config.url ?: config.iframe
                 if (!cozulmus.isNullOrBlank()) {
                     video = cozulmus
                     configType = config.config?.t
+                    diag("ADIM4-POST", "cfg[$i] video BULUNDU » $video type=$configType")
                     break
+                } else {
+                    diag("ADIM4-POST", "cfg[$i] success=true ama video alanı BOŞ")
                 }
+            } else {
+                diag("ADIM4-POST", "cfg[$i] success=false (sunucu reddetti)")
             }
         }
 
-        // POST başarısız oldu veya video alınamadı → WebView yedekleme
+        // ── ADIM 5: POST başarısız → WebView yedekleme ───────────────────
         if (video.isNullOrBlank()) {
-            Log.e("DZP", "POST ile alınamadı (success=$anySuccess), WebView yakalayıcı deneniyor...")
+            diag("ADIM5-WEBVIEW", "POST başarısız (anySuccess=$anySuccess) → WebView yedekleme")
             return webViewFallback(sayfa.url, aktifOrigin, subtitleCallback, callback)
         }
 
-        Log.e("DZP", "Hedef video/iframe » $video")
+        // ── ADIM 6: Çözülen URL'yi extractor'a yönlendir ─────────────────
+        diag("ADIM6-HANDLE", "video=$video")
         return handleResolved(video, sayfa.url, subtitleCallback, callback)
     }
 
     // ---------------------------------------------------------------------
-    // WebView yedekleme (filtreleme eklendi)
+    // WebView yedekleme — [DIAG] yakalananların TAMAMINI logla
     // ---------------------------------------------------------------------
     private suspend fun webViewFallback(
         pageUrl: String,
@@ -443,32 +494,49 @@ class DiziPalOrijinal : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        diag("ADIM5-WEBVIEW", "başladı pageUrl=$pageUrl origin=$aktifOrigin")
+
         val resolved = runCatching {
             WebViewResolver(
-                interceptUrl = Regex("""(\.m3u8|dplayer|nm\.php|embed-[a-z0-9]+\.html|master\.m3u8)"""),
+                interceptUrl = Regex("""(\.m3u8|dplayer|nm\.php|embed-[a-z0-9]+\.html|master\.m3u8|/i\?v=)"""),
                 userAgent    = USER_AGENT,
                 useOkhttp    = false,
                 timeout      = 30_000L
             ).resolveUsingWebView(pageUrl, referer = "${aktifOrigin}/")
-        }.getOrNull()
+        }
+        resolved.onFailure { diag("ADIM5-WEBVIEW", "HATA » ${it.message}") }
 
-        val yakalananUrl = resolved?.first?.url?.toString()
+        val pair = resolved.getOrNull()
+        val yakalananUrl = pair?.first?.url?.toString()
+        val allUrls = pair?.second?.mapNotNull { it.first?.url?.toString() } ?: emptyList()
 
-        // Kritik: ajax-player-config gibi API çağrılarını filtrele, sadece gerçek oynatıcı kaynaklarını kabul et
-        if (!yakalananUrl.isNullOrBlank() &&
-            !yakalananUrl.contains("ajax-player-config") &&
-            !yakalananUrl.endsWith("/ajax-player-config")
-        ) {
-            Log.e("DZP", "WebView yakaladı » $yakalananUrl")
-            return handleResolved(yakalananUrl, pageUrl, subtitleCallback, callback)
+        diag("ADIM5-WEBVIEW", "ana yakalanan » $yakalananUrl")
+        diag("ADIM5-WEBVIEW", "tüm yakalananlar (${allUrls.size}): ${allUrls.take(10)}")
+
+        // Geçerli oynatıcı kaynağı filtrele
+        val gecerli = allUrls.firstOrNull { url ->
+            !url.contains("ajax-player-config") &&
+            (url.contains(".m3u8") || url.contains("dplayer") ||
+             url.contains("nm.php") || url.contains("embed-") ||
+             url.contains("/i?v="))
+        } ?: yakalananUrl?.takeIf { url ->
+            !url.contains("ajax-player-config") &&
+            (url.contains(".m3u8") || url.contains("dplayer") ||
+             url.contains("nm.php") || url.contains("embed-") ||
+             url.contains("/i?v="))
         }
 
-        Log.e("DZP", "WebView de kaynak yakalayamadı (yakalanan: $yakalananUrl)")
+        if (!gecerli.isNullOrBlank()) {
+            diag("ADIM5-WEBVIEW", "GEÇERLİ kaynak » $gecerli")
+            return handleResolved(gecerli, pageUrl, subtitleCallback, callback)
+        }
+
+        diag("ADIM5-WEBVIEW", "HATA: geçerli kaynak yok! yakalananlar: ${allUrls.take(5)}")
         return false
     }
 
     // ---------------------------------------------------------------------
-    // Yakalanan/çözülen URL'yi uygun extractor'a yönlendir
+    // handleResolved — [DIAG] hangi extractor seçildi
     // ---------------------------------------------------------------------
     private suspend fun handleResolved(
         videoRaw: String,
@@ -483,17 +551,23 @@ class DiziPalOrijinal : MainAPI() {
 
         val iframe = if (videoRaw.contains("<iframe")) {
             Regex("""src=["']([^"']+)["']""").find(videoRaw)?.groupValues?.get(1) ?: return false
-        } else {
-            videoRaw
-        }
+        } else videoRaw
 
-        // 1. NP_CONFIG / dplayer82 oynatıcısı
+        diag("ADIM6-HANDLE", "iframe=$iframe origin=$aktifOrigin")
+
+        // 1. NP_CONFIG / dplayer82
         if (iframe.contains("dplayer") || iframe.contains("/nm.php")) {
-            if (extractNpPlayer(iframe, "${aktifOrigin}/", subtitleCallback, callback)) return true
+            diag("ADIM6-HANDLE", "→ NP_PLAYER deneniyor")
+            if (extractNpPlayer(iframe, "${aktifOrigin}/", subtitleCallback, callback)) {
+                diag("ADIM6-HANDLE", "NP_PLAYER BAŞARILI")
+                return true
+            }
+            diag("ADIM6-HANDLE", "NP_PLAYER BAŞARISIZ")
         }
 
-        // 2. Doğrudan M3U8 akışı
+        // 2. Doğrudan M3U8
         if (iframe.contains(".m3u8")) {
+            diag("ADIM6-HANDLE", "→ M3U8 doğrudan")
             val origin = runCatching {
                 val uri = URI(iframe)
                 "${uri.scheme}://${uri.host}"
@@ -509,25 +583,29 @@ class DiziPalOrijinal : MainAPI() {
                     )
                 }
             )
+            diag("ADIM6-HANDLE", "M3U8 callback gönderildi")
             return true
         }
 
-        // 3. XFileSharing / JWPlayer embed
-        if (Regex("""/embed-[a-z0-9]+\.html""").containsMatchIn(iframe) || iframe.contains("superadjacentsoddenly")) {
-            if (extractJwEmbed(iframe, "${aktifOrigin}/", subtitleCallback, callback)) return true
+        // 3. JW / XFileSharing embed
+        if (Regex("""/embed-[a-z0-9]+\.html""").containsMatchIn(iframe) ||
+            iframe.contains("superadjacentsoddenly") ||
+            iframe.contains("formationfeed.net")) {
+            diag("ADIM6-HANDLE", "→ JW_EMBED deneniyor")
+            if (extractJwEmbed(iframe, "${aktifOrigin}/", subtitleCallback, callback)) {
+                diag("ADIM6-HANDLE", "JW_EMBED BAŞARILI")
+                return true
+            }
+            diag("ADIM6-HANDLE", "JW_EMBED BAŞARISIZ")
         }
 
-        // 4. formationfeed.net özel embed (logcat'te görülen)
-        if (iframe.contains("formationfeed.net")) {
-            if (extractJwEmbed(iframe, "${aktifOrigin}/", subtitleCallback, callback)) return true
-        }
-
-        // 5. Diğer genel oynatıcılar
+        // 4. Genel
+        diag("ADIM6-HANDLE", "→ loadExtractor genel")
         return loadExtractor(iframe, "${aktifOrigin}/", subtitleCallback, callback)
     }
 
     // ---------------------------------------------------------------------
-    // JW / XFileSharing embed
+    // JW / XFileSharing — [DIAG] adım adım
     // ---------------------------------------------------------------------
     private suspend fun extractJwEmbed(
         embedUrl: String,
@@ -535,6 +613,7 @@ class DiziPalOrijinal : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        diag("JW", "başladı embedUrl=$embedUrl referer=$refererUrl")
         val html = runCatching {
             app.get(
                 embedUrl,
@@ -545,19 +624,31 @@ class DiziPalOrijinal : MainAPI() {
                     "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
                 )
             ).text
-        }.getOrNull() ?: return false
+        }.getOrNull() ?: run { diag("JW", "HTML alınamadı"); return false }
 
+        diag("JW", "html boyut=${html.length}")
         val unpacked = getAndUnpack(html)
         val targetText = if (unpacked.contains("master.m3u8") || unpacked.contains("sources:")) unpacked else html
+        diag("JW", "unpacked=${unpacked != html} target boyut=${targetText.length}")
 
         val aesToken = Regex("""aes[Tt]oken\s*:\s*["']([^"']+)["']""")
             .find(targetText)?.groupValues?.get(1)
+        diag("JW", "aesToken=${aesToken?.take(30)}")
 
         val withCreds = Regex("""withCredentials\s*:\s*true""").containsMatchIn(targetText)
-        val jwCookies = if (withCreds) tarayiciCerezleri(embedUrl) else emptyMap()
+        diag("JW", "withCredentials=$withCreds")
 
         var m3u8Url = Regex("""["'](https?://[^"']+\.m3u8[^"']*)["']""")
-            .find(targetText)?.groupValues?.get(1) ?: return false
+            .find(targetText)?.groupValues?.get(1)
+        diag("JW", "m3u8 ham=$m3u8Url")
+
+        if (m3u8Url == null) {
+            // Daha geniş arama — kaynak satırı
+            m3u8Url = Regex("""(?:source|file|src)\s*:\s*["'](https?://[^"']+)["']""")
+                .find(targetText)?.groupValues?.get(1)
+            diag("JW", "m3u8 geniş arama=$m3u8Url")
+        }
+        if (m3u8Url == null) { diag("JW", "HATA: m3u8 bulunamadı"); return false }
 
         if (!aesToken.isNullOrBlank() && !m3u8Url.contains("token=")) {
             val sep = if (m3u8Url.contains("?")) "&" else "?"
@@ -574,15 +665,6 @@ class DiziPalOrijinal : MainAPI() {
             "${uri.scheme}://${uri.host}"
         }.getOrDefault(refererUrl.trimEnd('/'))
 
-        val headers = mutableMapOf(
-            "Referer" to "$origin/",
-            "Origin" to origin,
-            "User-Agent" to USER_AGENT
-        )
-        if (jwCookies.isNotEmpty()) {
-            headers["Cookie"] = jwCookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
-        }
-
         callback.invoke(
             newExtractorLink(
                 source  = this.name,
@@ -592,14 +674,19 @@ class DiziPalOrijinal : MainAPI() {
             ) {
                 this.referer = "$origin/"
                 this.quality = Qualities.Unknown.value
-                this.headers = headers
+                this.headers = mapOf(
+                    "Referer" to "$origin/",
+                    "Origin" to origin,
+                    "User-Agent" to USER_AGENT
+                )
             }
         )
+        diag("JW", "BAŞARILI m3u8=$m3u8Url")
         return true
     }
 
     // ---------------------------------------------------------------------
-    // NP_CONFIG / PoW oynatıcı
+    // NP_CONFIG / PoW — [DIAG]
     // ---------------------------------------------------------------------
     private suspend fun extractNpPlayer(
         iframeUrl: String,
@@ -607,18 +694,22 @@ class DiziPalOrijinal : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        diag("NP", "başladı iframeUrl=$iframeUrl")
         val html = runCatching {
-            app.get(
-                iframeUrl,
-                referer = refererUrl,
-                headers = mapOf("User-Agent" to USER_AGENT)
-            ).text
-        }.getOrNull() ?: return false
+            app.get(iframeUrl, referer = refererUrl, headers = mapOf("User-Agent" to USER_AGENT)).text
+        }.getOrNull() ?: run { diag("NP", "HTML alınamadı"); return false }
 
+        diag("NP", "html boyut=${html.length}")
         val configJson = Regex("""window\.NP_CONFIG\s*=\s*(\{.*?\});\s*(?:window\.localStorage2|</script>)""", RegexOption.DOT_MATCHES_ALL)
-            .find(html)?.groupValues?.get(1) ?: return false
+            .find(html)?.groupValues?.get(1)
+        if (configJson == null) { diag("NP", "HATA: NP_CONFIG bulunamadı"); return false }
+        diag("NP", "NP_CONFIG boyut=${configJson.length}")
 
-        val npConfig = AppUtils.tryParseJson<NpConfig>(configJson) ?: return false
+        val npConfig = AppUtils.tryParseJson<NpConfig>(configJson)
+        if (npConfig == null) { diag("NP", "HATA: NP_CONFIG parse edilemedi"); return false }
+
+        diag("NP", "sources=${npConfig.sources?.size} subtitles=${npConfig.subtitles?.size} gate=${npConfig.gate != null}")
+
         val origin = runCatching {
             val uri = URI(iframeUrl)
             "${uri.scheme}://${uri.host}"
@@ -626,8 +717,7 @@ class DiziPalOrijinal : MainAPI() {
 
         npConfig.subtitles?.forEach { sub ->
             val subUrl = sub.url ?: return@forEach
-            val label = sub.label ?: sub.lang ?: "Altyazı"
-            subtitleCallback.invoke(SubtitleFile(label, subUrl))
+            subtitleCallback.invoke(SubtitleFile(sub.label ?: sub.lang ?: "Altyazı", subUrl))
         }
 
         val gateSalt = Regex("""String\.fromCharCode\(([\d,\s]+)\)""")
@@ -635,6 +725,7 @@ class DiziPalOrijinal : MainAPI() {
             ?.split(",")
             ?.mapNotNull { it.trim().toIntOrNull()?.toChar() }
             ?.joinToString("") ?: ""
+        diag("NP", "gateSalt='$gateSalt'")
 
         val gateN = npConfig.gate?.n
         val gateB = npConfig.gate?.b ?: 12
@@ -642,7 +733,9 @@ class DiziPalOrijinal : MainAPI() {
 
         if (!gateN.isNullOrBlank() && gateSalt.isNotEmpty()) {
             powSolution = solveNpGate(gateN, gateSalt, gateB)
-            Log.d("DZP", "NP_GATE çözüldü » n=$gateN, sol=$powSolution")
+            diag("NP", "PoW çözüldü n=$gateN sol=$powSolution")
+        } else {
+            diag("NP", "PoW atlandı (gateN=$gateN salt='$gateSalt')")
         }
 
         var foundAny = false
@@ -652,15 +745,7 @@ class DiziPalOrijinal : MainAPI() {
                 val sep = if (masterUrl.contains("?")) "&" else "?"
                 masterUrl = "$masterUrl${sep}pow=$powSolution&n=$gateN"
             }
-
-            val headers = mutableMapOf(
-                "Referer" to "$origin/",
-                "Origin" to origin,
-                "User-Agent" to USER_AGENT
-            )
-            if (!powSolution.isNullOrBlank()) {
-                headers["X-NP-Gate"] = powSolution
-            }
+            diag("NP", "source '${src.title}' → $masterUrl")
 
             callback.invoke(
                 newExtractorLink(
@@ -671,12 +756,16 @@ class DiziPalOrijinal : MainAPI() {
                 ) {
                     this.referer = "$origin/"
                     this.quality = Qualities.Unknown.value
-                    this.headers = headers
+                    this.headers = mutableMapOf(
+                        "Referer" to "$origin/",
+                        "Origin" to origin,
+                        "User-Agent" to USER_AGENT
+                    ).apply { if (!powSolution.isNullOrBlank()) put("X-NP-Gate", powSolution) }
                 }
             )
             foundAny = true
         }
-
+        diag("NP", "sonuç foundAny=$foundAny")
         return foundAny
     }
 
@@ -685,11 +774,8 @@ class DiziPalOrijinal : MainAPI() {
         val mask = (1 shl bits) - 1
         for (qh in 0 until 10_000_000) {
             val rhw = qh.toString()
-            val input = "$zb$salt$rhw$salt".toByteArray(Charsets.UTF_8)
-            val hash = digest.digest(input)
-            if (hash.size >= 3 && ((hash[2].toInt() and 0xFF) and mask) == 0) {
-                return rhw
-            }
+            val hash = digest.digest("$zb$salt$rhw$salt".toByteArray(Charsets.UTF_8))
+            if (hash.size >= 3 && ((hash[2].toInt() and 0xFF) and mask) == 0) return rhw
         }
         return ""
     }
@@ -701,7 +787,6 @@ class DiziPalOrijinal : MainAPI() {
             val key = ByteArray(minOf(k1.size, k2.size)) { (k1[it].toInt() xor k2[it].toInt()).toByte() }
             val iv  = base64DecodeArray(enc.iv ?: return null)
             val ct  = base64DecodeArray(enc.c ?: return null)
-
             val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
             String(cipher.doFinal(ct), Charsets.UTF_8)
@@ -715,39 +800,33 @@ class DiziPalOrijinal : MainAPI() {
         @JsonProperty("url")     val url: String?        = null,
         @JsonProperty("iframe")  val iframe: String?     = null
     )
-
     data class ConfigData(
         @JsonProperty("v") val v: String? = null,
         @JsonProperty("t") val t: String? = null,
         @JsonProperty("p") val p: String? = null
     )
-
     data class EncData(
         @JsonProperty("c")  val c: String?  = null,
         @JsonProperty("iv") val iv: String? = null,
         @JsonProperty("k1") val k1: String? = null,
         @JsonProperty("k2") val k2: String? = null
     )
-
     data class NpConfig(
         @JsonProperty("sources")   val sources: List<NpSource>?     = null,
         @JsonProperty("subtitles") val subtitles: List<NpSubtitle>? = null,
         @JsonProperty("gate")      val gate: NpGate?                = null
     )
-
     data class NpSource(
         @JsonProperty("title")  val title: String?  = null,
         @JsonProperty("kind")   val kind: String?   = null,
         @JsonProperty("master") val master: String? = null
     )
-
     data class NpSubtitle(
         @JsonProperty("label")  val label: String?   = null,
         @JsonProperty("lang")   val lang: String?    = null,
         @JsonProperty("forced") val forced: Boolean? = null,
         @JsonProperty("url")    val url: String?     = null
     )
-
     data class NpGate(
         @JsonProperty("n") val n: String? = null,
         @JsonProperty("b") val b: Int?    = null
