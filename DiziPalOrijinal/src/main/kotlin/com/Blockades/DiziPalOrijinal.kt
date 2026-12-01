@@ -23,6 +23,7 @@ import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.newExtractorLink
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -68,21 +69,18 @@ class DiziPalOrijinal : MainAPI() {
 
         val home = mutableListOf<SearchResponse>()
 
-        // 1. Yeni Next.js arayüzündeki kartlar (a.tc)
         document.select("a.tc").forEach { element ->
             element.toCardSearchResult()?.let { res ->
                 if (home.none { it.url == res.url }) home.add(res)
             }
         }
 
-        // 2. Bölüm kartları (a.ecl — güncel bölümler)
         document.select("a.ecl").forEach { element ->
             element.toEpisodeSearchResult()?.let { res ->
                 if (home.none { it.url == res.url }) home.add(res)
             }
         }
 
-        // 3. Fallback: Diğer kart ve liste elemanları
         if (home.isEmpty()) {
             document.select("a[href*='/series/'], a[href*='/movies/'], a[href*='/bolum/']").forEach { element ->
                 element.toCardSearchResult()?.let { res ->
@@ -98,7 +96,6 @@ class DiziPalOrijinal : MainAPI() {
         val href = fixUrlNull(this.attr("href")) ?: return null
         if (!href.contains("/series/") && !href.contains("/movies/") && !href.contains("/bolum/")) return null
 
-        // Başlık seçicileri — HTML'de class'sız span'lara karşı genişletildi
         val title = this.selectFirst("span.tt")?.text()?.trim()
             ?: this.selectFirst("span.ft1")?.text()?.trim()
             ?: this.selectFirst("span.tn")?.text()?.trim()
@@ -116,10 +113,8 @@ class DiziPalOrijinal : MainAPI() {
                 newTvSeriesSearchResponse(title, href, TvType.TvSeries) { this.posterUrl = posterUrl }
             href.contains("/movies/") ->
                 newMovieSearchResponse(title, href, TvType.Movie) { this.posterUrl = posterUrl }
-            href.contains("/bolum/") -> {
-                // Bölüm linkini doğrudan bölüm olarak döndür (series URL tahmini yapma)
+            href.contains("/bolum/") ->
                 newTvSeriesSearchResponse(title, href, TvType.TvSeries) { this.posterUrl = posterUrl }
-            }
             else -> null
         }
     }
@@ -216,7 +211,6 @@ class DiziPalOrijinal : MainAPI() {
         if (isSeries) {
             val episodes = mutableListOf<Episode>()
 
-            // 1. JSON-LD containsSeason
             val containsSeason = jsonLd?.opt("containsSeason")
             if (containsSeason is JSONArray) {
                 for (sIdx in 0 until containsSeason.length()) {
@@ -257,7 +251,6 @@ class DiziPalOrijinal : MainAPI() {
                 }
             }
 
-            // 2. Fallback: DOM üzerindeki bölüm linkleri
             if (episodes.isEmpty()) {
                 document.select("a[href*='/bolum/']").forEach { link ->
                     val epHref = fixUrlNull(link.attr("href")) ?: return@forEach
@@ -300,7 +293,6 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     private fun extractJsonLd(html: String, targetType: String): JSONObject? {
-        // Hem "@type":"TVSeries" hem "@type": "TVSeries" formatlarını yakala
         val typeRegex = Regex(""""@type"\s*:\s*"$targetType"""")
         val match = typeRegex.find(html) ?: return null
         val pos = match.range.first
@@ -349,7 +341,7 @@ class DiziPalOrijinal : MainAPI() {
         val config = extractNpConfig(html)
         if (config == null) {
             Log.e("DiziPal", "--> NP_CONFIG bulunamadı! Eski yöntem deneniyor...")
-            return loadLinksLegacy(response, data, subtitleCallback, callback)
+            return loadLinksLegacy(html, data, subtitleCallback, callback)
         }
 
         // 2. Altyazılar
@@ -382,19 +374,20 @@ class DiziPalOrijinal : MainAPI() {
             Log.d("DiziPal", "--> Kaynak: $title → $master")
 
             callback(
-                ExtractorLink(
+                newExtractorLink(
                     source = this.name,
                     name = title,
                     url = master,
-                    referer = "https://four.dplayer82.site/",
-                    quality = ExtractorLink.QUALITY_1080P,
-                    isM3u8 = true,
-                    headers = mapOf(
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "https://four.dplayer82.site/"
+                    this.quality = 1080
+                    this.headers = mapOf(
                         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                         "Referer" to "https://four.dplayer82.site/",
                         "Origin" to "https://four.dplayer82.site"
                     )
-                )
+                }
             )
             found = true
         }
@@ -436,13 +429,11 @@ class DiziPalOrijinal : MainAPI() {
     //  ESKİ YÖNTEM (Fallback) — ciphertext/iv/salt varsa
     // ===================================================================
     private suspend fun loadLinksLegacy(
-        response: com.lagradost.cloudstream3.app.AppResponse,
+        html: String,
         data: String,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val html = response.text
-
         val ctMatch   = Regex("""\\*"ciphertext\\*"\s*:\s*\\*"([^\\"]+)\\*"""").find(html)?.groupValues?.get(1)
         val ivMatch   = Regex("""\\*"iv\\*"\s*:\s*\\*"([^\\"]+)\\*"""").find(html)?.groupValues?.get(1)
         val saltMatch = Regex("""\\*"salt\\*"\s*:\s*\\*"([^\\"]+)\\*"""").find(html)?.groupValues?.get(1)
@@ -454,9 +445,10 @@ class DiziPalOrijinal : MainAPI() {
         var iframeUrl = if (ctMatch != null && ivMatch != null && saltMatch != null) {
             decryptDizipalParams(ctMatch, ivMatch, saltMatch, passphrase)
         } else {
-            val encryptedText = response.document.selectFirst("div[data-rm-k=true]")?.text() ?: ""
+            val doc = Jsoup.parse(html)
+            val encryptedText = doc.selectFirst("div[data-rm-k=true]")?.text() ?: ""
             if (encryptedText.isNotEmpty()) decryptDizipalData(encryptedText)
-            else response.document.selectFirst("iframe")?.attr("src") ?: ""
+            else doc.selectFirst("iframe")?.attr("src") ?: ""
         }
 
         if (iframeUrl.isNotEmpty()) {
