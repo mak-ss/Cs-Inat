@@ -1,4 +1,4 @@
-package com.neowatch
+package com.Blockades
 
 import android.util.Log
 import android.webkit.CookieManager
