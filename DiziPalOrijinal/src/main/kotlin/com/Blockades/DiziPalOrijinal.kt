@@ -264,31 +264,62 @@ class DiziPalOrijinal : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        Log.d("DZP", "data » $data")
+        Log.e("DZP", "loadLinks başladı » $data")
         val sayfa    = sayfaGetir(data)
         val document = sayfa.document
         if (document.dogrulamaSayfasi()) {
+            Log.e("DZP", "Doğrulama sayfasında takıldı!")
             dogrulamaUyarisi()
             return false
         }
 
-        val cfg = document.selectFirst("#videoContainer")?.attr("data-cfg")?.takeIf { it.isNotBlank() } ?: return false
+        // Gerçek aktif baseUrl'i sayfadan al (domain değişmişse yönlenen adresi kullan)
+        val aktifOrigin = runCatching {
+            val uri = URI(sayfa.url)
+            "${uri.scheme}://${uri.host}"
+        }.getOrDefault(mainUrl)
 
-        val config = app.post(
-            "${mainUrl}/ajax-player-config",
+        val videoContainer = document.selectFirst("#videoContainer")
+        val cfg = videoContainer?.attr("data-cfg")?.takeIf { it.isNotBlank() }
+        if (cfg == null) {
+            Log.e("DZP", "#videoContainer veya data-cfg bulunamadı! Title: ${document.title()}")
+            return false
+        }
+
+        val csrfToken = document.selectFirst("meta[name=csrf-token]")?.attr("content").orEmpty()
+        val postHeaders = mutableMapOf(
+            "X-Requested-With" to "XMLHttpRequest",
+            "Origin" to aktifOrigin,
+            "User-Agent" to USER_AGENT,
+            "Accept" to "application/json, text/javascript, */*; q=0.01"
+        )
+        if (csrfToken.isNotBlank()) {
+            postHeaders["X-CSRF-TOKEN"] = csrfToken
+        }
+
+        val postYanit = app.post(
+            "${aktifOrigin}/ajax-player-config",
             data    = mapOf("cfg" to cfg),
-            referer = data,
+            referer = sayfa.url,
             cookies = dogrulamaCerezleri + sayfa.cookies,
-            headers = mapOf(
-                "X-Requested-With" to "XMLHttpRequest",
-                "Origin" to mainUrl,
-                "User-Agent" to USER_AGENT
-            )
-        ).parsedSafe<PlayerConfig>() ?: return false
+            headers = postHeaders
+        )
 
-        val video = config.enc?.let { coz(it) } ?: config.config?.v
-        if (video.isNullOrBlank()) return false
-        Log.d("DZP", "video » $video")
+        val rawJson = postYanit.text
+        Log.e("DZP", "ajax-player-config yanıt (${postYanit.code}) » ${rawJson.take(300)}")
+
+        val config = AppUtils.tryParseJson<PlayerConfig>(rawJson)
+        if (config == null) {
+            Log.e("DZP", "PlayerConfig JSON parse edilemedi!")
+            return false
+        }
+
+        val video = config.enc?.let { coz(it) } ?: config.config?.v ?: config.url ?: config.iframe
+        if (video.isNullOrBlank()) {
+            Log.e("DZP", "Çözülen video/iframe boş! success=${config.success}")
+            return false
+        }
+        Log.e("DZP", "Çözülen video » $video")
 
         val iframe = if (video.contains("<iframe")) {
             Regex("""src=["']([^"']+)["']""").find(video)?.groupValues?.get(1) ?: return false
@@ -298,7 +329,7 @@ class DiziPalOrijinal : MainAPI() {
 
         // 1. NP_CONFIG / dplayer82 oynatıcısı kontrolü
         if (iframe.contains("dplayer") || iframe.contains("/nm.php")) {
-            if (extractNpPlayer(iframe, "${mainUrl}/", subtitleCallback, callback)) return true
+            if (extractNpPlayer(iframe, "${aktifOrigin}/", subtitleCallback, callback)) return true
         }
 
         // 2. Doğrudan M3U8 akışı (örn: superadjacentsoddenly.xyz/hls2/.../master.m3u8?v=...)
@@ -306,13 +337,13 @@ class DiziPalOrijinal : MainAPI() {
             val origin = runCatching {
                 val uri = URI(iframe)
                 "${uri.scheme}://${uri.host}"
-            }.getOrDefault(mainUrl)
+            }.getOrDefault(aktifOrigin)
             callback.invoke(
                 newExtractorLink(this.name, this.name, iframe, ExtractorLinkType.M3U8) {
-                    this.referer = if (origin != mainUrl) "$origin/" else "${mainUrl}/"
+                    this.referer = if (origin != aktifOrigin) "$origin/" else "${aktifOrigin}/"
                     this.quality = Qualities.Unknown.value
                     this.headers = mapOf(
-                        "Referer" to (if (origin != mainUrl) "$origin/" else "${mainUrl}/"),
+                        "Referer" to (if (origin != aktifOrigin) "$origin/" else "${aktifOrigin}/"),
                         "Origin" to origin,
                         "User-Agent" to USER_AGENT
                     )
@@ -323,18 +354,14 @@ class DiziPalOrijinal : MainAPI() {
 
         // 3. XFileSharing / JWPlayer embed sayfası (superadjacentsoddenly, formationfeed vb. -> master.m3u8 çıkarıcı)
         if (Regex("""/embed-[a-z0-9]+\.html""").containsMatchIn(iframe) || iframe.contains("superadjacentsoddenly")) {
-            if (extractJwEmbed(iframe, "${mainUrl}/", subtitleCallback, callback)) return true
+            if (extractJwEmbed(iframe, "${aktifOrigin}/", subtitleCallback, callback)) return true
         }
 
-        // 4. Diğer genel oynatıcılar (VidMoly vb.)
-        loadExtractor(iframe, "${mainUrl}/", subtitleCallback, callback)
+        // 4. Diğer genel oynatıcılar
+        loadExtractor(iframe, "${aktifOrigin}/", subtitleCallback, callback)
         return true
     }
 
-    /**
-     * XFileSharing tabanlı embed sayfalarından (packed JS veya düz kaynak)
-     * master.m3u8?v=... bağlantısını ve varsa altyazıları çıkarır.
-     */
     private suspend fun extractJwEmbed(
         embedUrl: String,
         refererUrl: String,
@@ -353,7 +380,6 @@ class DiziPalOrijinal : MainAPI() {
         val m3u8Url = Regex("""["'](https?://[^"']+\.m3u8[^"']*)["']""")
             .find(targetText)?.groupValues?.get(1) ?: return false
 
-        // Varsa VTT/SRT altyazılarını ekle
         Regex("""file\s*:\s*["'](https?://[^"']+\.(?:vtt|srt)[^"']*)["']\s*,\s*label\s*:\s*["']([^"']+)["']""")
             .findAll(targetText).forEach { match ->
                 subtitleCallback.invoke(SubtitleFile(match.groupValues[2], match.groupValues[1]))
@@ -491,7 +517,9 @@ class DiziPalOrijinal : MainAPI() {
     data class PlayerConfig(
         @JsonProperty("success") val success: Boolean?   = null,
         @JsonProperty("config")  val config: ConfigData? = null,
-        @JsonProperty("enc")     val enc: EncData?       = null
+        @JsonProperty("enc")     val enc: EncData?       = null,
+        @JsonProperty("url")     val url: String?        = null,
+        @JsonProperty("iframe")  val iframe: String?     = null
     )
 
     data class ConfigData(
