@@ -297,24 +297,12 @@ class DiziPalOrijinal : MainAPI() {
                     }
                 )
             }
-            iframe.contains("vidmoly") -> {
-                VidMolyNeo().getUrl(iframe, "${mainUrl}/", subtitleCallback, callback)
-            }
-            Regex("""/embed-[a-z0-9]{12}\.html""").containsMatchIn(iframe) -> {
-                var bulundu = false
-                JwKaynak().getUrl(iframe, "${mainUrl}/", subtitleCallback) { bulundu = true; callback.invoke(it) }
-                if (!bulundu) loadExtractor(iframe, "${mainUrl}/", subtitleCallback, callback)
-            }
             else -> loadExtractor(iframe, "${mainUrl}/", subtitleCallback, callback)
         }
 
         return true
     }
 
-    /**
-     * Paylaştığın HTML içindeki window.NP_CONFIG ve window.NP_GATE yapısını ayrıştırır.
-     * Gerekirse SHA-256 Proof-of-Work anahtarını (NP_GATE) hesaplayıp master m3u8 isteğine ekler.
-     */
     private suspend fun extractNpPlayer(
         iframeUrl: String,
         refererUrl: String,
@@ -336,14 +324,12 @@ class DiziPalOrijinal : MainAPI() {
             "${uri.scheme}://${uri.host}"
         }.getOrDefault("https://four.dplayer82.site")
 
-        // 1. Altyazıları ekle (Türkçe, Türkçe Forced, İngilizce vb.)
         npConfig.subtitles?.forEach { sub ->
             val subUrl = sub.url ?: return@forEach
             val label = sub.label ?: sub.lang ?: "Altyazı"
             subtitleCallback.invoke(SubtitleFile(label, subUrl))
         }
 
-        // 2. NP_GATE Proof-of-Work hesaplaması
         val gateSalt = Regex("""String\.fromCharCode\(([\d,\s]+)\)""")
             .find(html)?.groupValues?.get(1)
             ?.split(",")
@@ -359,7 +345,6 @@ class DiziPalOrijinal : MainAPI() {
             Log.d("DZP", "NP_GATE çözüldü » n=$gateN, sol=$powSolution")
         }
 
-        // 3. Video kaynaklarını (sources) işle
         var foundAny = false
         npConfig.sources?.forEach { src ->
             var masterUrl = src.master ?: return@forEach
@@ -395,12 +380,9 @@ class DiziPalOrijinal : MainAPI() {
         return foundAny
     }
 
-    /**
-     * JS tarafındaki `(_cbu(_zb + _zrlu + _rhw + _zrlu)[2] & 4095) === 0` kontrolünün SHA-256 karşılığı.
-     */
     private fun solveNpGate(zb: String, salt: String, bits: Int): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        val mask = (1 shl bits) - 1 // bits=12 için 4095 (0x0FFF)
+        val mask = (1 shl bits) - 1
         for (qh in 0 until 10_000_000) {
             val rhw = qh.toString()
             val input = "$zb$salt$rhw$salt".toByteArray(Charsets.UTF_8)
