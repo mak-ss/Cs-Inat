@@ -19,7 +19,7 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 class DiziPalOrijinal : MainAPI() {
-    override var mainUrl              = "https://dizipal2162.com"
+    override var mainUrl              = "https://dizipal2163.com"
     override var name                 = "DiziPalOrijinal"
     override val hasMainPage          = true
     override var lang                 = "tr"
@@ -32,15 +32,18 @@ class DiziPalOrijinal : MainAPI() {
         "${mainUrl}/bolumler"                 to "Son Bölümler",
         "${mainUrl}/diziler"                  to "Yeni Diziler",
         "${mainUrl}/filmler"                  to "Yeni Filmler",
+        "${mainUrl}/trend"                    to "Trend",
+        "${mainUrl}/anime"                    to "Anime",
         "${mainUrl}/platform/netflix"         to "Netflix",
         "${mainUrl}/platform/exxen"           to "Exxen",
         "${mainUrl}/platform/blutv"           to "BluTV",
         "${mainUrl}/platform/disney-plus"     to "Disney+",
-        "${mainUrl}/platform/prime-video"     to "Amazon Prime",
+        "${mainUrl}/platform/prime-video"     to "Prime Video",
         "${mainUrl}/platform/max"             to "Max",
         "${mainUrl}/platform/gain"            to "Gain",
-        "${mainUrl}/platform/tabii"           to "Tabii",
-        "${mainUrl}/kategori/bilim-kurgu"     to "Bilimkurgu",
+        "${mainUrl}/platform/paramount-plus"  to "Paramount+",
+        "${mainUrl}/platform/tabii"           to "tabii",
+        "${mainUrl}/kategori/bilim-kurgu"     to "Bilim-Kurgu",
         "${mainUrl}/kategori/komedi"          to "Komedi",
         "${mainUrl}/kategori/belgesel"        to "Belgesel",
     )
@@ -104,7 +107,10 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val sayfali  = request.data.endsWith("/bolumler") || request.data.endsWith("/diziler") || request.data.endsWith("/filmler")
+        val sayfali = request.data.endsWith("/bolumler") ||
+                      request.data.endsWith("/diziler") ||
+                      request.data.endsWith("/filmler") ||
+                      request.data.endsWith("/anime")
         if (!sayfali && page > 1) return newHomePageResponse(request.name, emptyList(), hasNext = false)
 
         val url      = if (page > 1) "${request.data}?page=${page}" else request.data
@@ -113,7 +119,7 @@ class DiziPalOrijinal : MainAPI() {
         val home = if (request.data.endsWith("/bolumler")) {
             document.select("a.episode-list-item").mapNotNull { it.sonBolumler() }
         } else {
-            document.select(".content-card a.card-link").mapNotNull { it.toSearchResult() }
+            document.select("li.content-card a.card-link, .content-card a.card-link").mapNotNull { it.toSearchResult() }
         }
 
         return newHomePageResponse(request.name, home, hasNext = sayfali && home.isNotEmpty())
@@ -133,7 +139,9 @@ class DiziPalOrijinal : MainAPI() {
     private fun Element.toSearchResult(): SearchResponse? {
         val title     = this.selectFirst("h3.card-title")?.text()?.trim() ?: return null
         val href      = fixUrlNull(this.attr("href")) ?: return null
-        val posterUrl = fixUrlNull(this.selectFirst("img")?.let { it.attr("data-src").ifBlank { it.attr("src") } })
+        val posterUrl = fixUrlNull(this.selectFirst("img")?.let {
+            it.attr("data-src").ifBlank { it.attr("src").takeUnless { s -> s.startsWith("data:") } ?: "" }
+        })
         val score     = this.selectFirst("span.card-rating")?.text()?.trim()
         val year      = this.selectFirst("span.card-year")?.text()?.trim()?.toIntOrNull()
 
@@ -154,7 +162,7 @@ class DiziPalOrijinal : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val document = app.get("${mainUrl}/arama", params = mapOf("q" to query), referer = "${mainUrl}/").document
-        return document.select(".content-card a.card-link").mapNotNull { it.toSearchResult() }
+        return document.select("li.content-card a.card-link, .content-card a.card-link").mapNotNull { it.toSearchResult() }
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
@@ -201,15 +209,16 @@ class DiziPalOrijinal : MainAPI() {
         }
 
         val episodes = document.select("a.detail-episode-item").mapNotNull {
-            val epHref    = fixUrlNull(it.attr("href")) ?: return@mapNotNull null
-            val epInfo    = it.selectFirst("div.detail-episode-subtitle")?.text()?.trim() ?: ""
-            val epSeason  = Regex("""(\d+)\.\s*Sezon""").find(epInfo)?.groupValues?.get(1)?.toIntOrNull()
+            val epHref     = fixUrlNull(it.attr("href")) ?: return@mapNotNull null
+            val epTitleRaw = it.selectFirst("div.detail-episode-title")?.text()?.trim() ?: ""
+            val epSubtitle = it.selectFirst("div.detail-episode-subtitle")?.text()?.trim()
+            val epSeason   = Regex("""(\d+)\.\s*Sezon""").find(epTitleRaw)?.groupValues?.get(1)?.toIntOrNull()
                 ?: Regex("""-(\d+)-sezon""").find(epHref)?.groupValues?.get(1)?.toIntOrNull()
-            val epEpisode = Regex("""(\d+)\.\s*Bölüm""").find(epInfo)?.groupValues?.get(1)?.toIntOrNull()
+            val epEpisode  = Regex("""(\d+)\.\s*Bölüm""").find(epTitleRaw)?.groupValues?.get(1)?.toIntOrNull()
                 ?: Regex("""-(\d+)-bolum""").find(epHref)?.groupValues?.get(1)?.toIntOrNull()
 
             newEpisode(epHref) {
-                this.name    = "${epEpisode ?: ""}. Bölüm"
+                this.name    = epSubtitle?.takeIf { s -> s.isNotBlank() } ?: "${epEpisode ?: ""}. Bölüm"
                 this.season  = epSeason
                 this.episode = epEpisode
             }
@@ -270,7 +279,11 @@ class DiziPalOrijinal : MainAPI() {
             data    = mapOf("cfg" to cfg),
             referer = data,
             cookies = dogrulamaCerezleri + sayfa.cookies,
-            headers = mapOf("X-Requested-With" to "XMLHttpRequest", "Origin" to mainUrl, "User-Agent" to USER_AGENT)
+            headers = mapOf(
+                "X-Requested-With" to "XMLHttpRequest",
+                "Origin" to mainUrl,
+                "User-Agent" to USER_AGENT
+            )
         ).parsedSafe<PlayerConfig>() ?: return false
 
         val video = config.enc?.let { coz(it) } ?: config.config?.v
@@ -283,23 +296,90 @@ class DiziPalOrijinal : MainAPI() {
             video
         }
 
-        // Yeni NP_CONFIG / dplayer82 oynatıcısı kontrolü
+        // 1. NP_CONFIG / dplayer82 oynatıcısı kontrolü
         if (iframe.contains("dplayer") || iframe.contains("/nm.php")) {
             if (extractNpPlayer(iframe, "${mainUrl}/", subtitleCallback, callback)) return true
         }
 
-        when {
-            config.config?.t == "m3u8" || iframe.contains(".m3u8") -> {
-                callback.invoke(
-                    newExtractorLink(this.name, this.name, iframe, ExtractorLinkType.M3U8) {
-                        this.referer = "${mainUrl}/"
-                        this.quality = Qualities.Unknown.value
-                    }
-                )
-            }
-            else -> loadExtractor(iframe, "${mainUrl}/", subtitleCallback, callback)
+        // 2. Doğrudan M3U8 akışı (örn: superadjacentsoddenly.xyz/hls2/.../master.m3u8?v=...)
+        if (config.config?.t == "m3u8" || iframe.contains(".m3u8")) {
+            val origin = runCatching {
+                val uri = URI(iframe)
+                "${uri.scheme}://${uri.host}"
+            }.getOrDefault(mainUrl)
+            callback.invoke(
+                newExtractorLink(this.name, this.name, iframe, ExtractorLinkType.M3U8) {
+                    this.referer = if (origin != mainUrl) "$origin/" else "${mainUrl}/"
+                    this.quality = Qualities.Unknown.value
+                    this.headers = mapOf(
+                        "Referer" to (if (origin != mainUrl) "$origin/" else "${mainUrl}/"),
+                        "Origin" to origin,
+                        "User-Agent" to USER_AGENT
+                    )
+                }
+            )
+            return true
         }
 
+        // 3. XFileSharing / JWPlayer embed sayfası (superadjacentsoddenly, formationfeed vb. -> master.m3u8 çıkarıcı)
+        if (Regex("""/embed-[a-z0-9]+\.html""").containsMatchIn(iframe) || iframe.contains("superadjacentsoddenly")) {
+            if (extractJwEmbed(iframe, "${mainUrl}/", subtitleCallback, callback)) return true
+        }
+
+        // 4. Diğer genel oynatıcılar (VidMoly vb.)
+        loadExtractor(iframe, "${mainUrl}/", subtitleCallback, callback)
+        return true
+    }
+
+    /**
+     * XFileSharing tabanlı embed sayfalarından (packed JS veya düz kaynak)
+     * master.m3u8?v=... bağlantısını ve varsa altyazıları çıkarır.
+     */
+    private suspend fun extractJwEmbed(
+        embedUrl: String,
+        refererUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val html = app.get(
+            embedUrl,
+            referer = refererUrl,
+            headers = mapOf("User-Agent" to USER_AGENT)
+        ).text
+
+        val unpacked = getAndUnpack(html)
+        val targetText = if (unpacked.contains("master.m3u8") || unpacked.contains("sources:")) unpacked else html
+
+        val m3u8Url = Regex("""["'](https?://[^"']+\.m3u8[^"']*)["']""")
+            .find(targetText)?.groupValues?.get(1) ?: return false
+
+        // Varsa VTT/SRT altyazılarını ekle
+        Regex("""file\s*:\s*["'](https?://[^"']+\.(?:vtt|srt)[^"']*)["']\s*,\s*label\s*:\s*["']([^"']+)["']""")
+            .findAll(targetText).forEach { match ->
+                subtitleCallback.invoke(SubtitleFile(match.groupValues[2], match.groupValues[1]))
+            }
+
+        val origin = runCatching {
+            val uri = URI(embedUrl)
+            "${uri.scheme}://${uri.host}"
+        }.getOrDefault(refererUrl.trimEnd('/'))
+
+        callback.invoke(
+            newExtractorLink(
+                source  = this.name,
+                name    = "${this.name} (HLS)",
+                url     = m3u8Url,
+                type    = ExtractorLinkType.M3U8
+            ) {
+                this.referer = "$origin/"
+                this.quality = Qualities.Unknown.value
+                this.headers = mapOf(
+                    "Referer" to "$origin/",
+                    "Origin" to origin,
+                    "User-Agent" to USER_AGENT
+                )
+            }
+        )
         return true
     }
 
