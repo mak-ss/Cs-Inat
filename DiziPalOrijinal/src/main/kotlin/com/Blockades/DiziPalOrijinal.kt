@@ -3,6 +3,7 @@ package com.Blockades
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -22,77 +23,93 @@ class DiziPalOrijinal : MainAPI() {
         TvType.Anime
     )
 
+    private val userAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
     private val defaultHeaders = mapOf(
-        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "User-Agent" to userAgent,
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language" to "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"
+        "Accept-Language" to "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer" to "$mainUrl/"
     )
 
+    // Posterlerin (cdnhipter.xyz) CloudStream'de boş görünmesini engeller
+    override fun getImageHeaders(url: String): Map<String, String> {
+        return mapOf(
+            "Referer" to "$mainUrl/",
+            "User-Agent" to userAgent
+        )
+    }
+
     override val mainPage = mainPageOf(
-        "$mainUrl/" to "Trend Diziler (Bu Hafta)",
-        "$mainUrl/diziler" to "Son Eklenen Diziler",
-        "$mainUrl/filmler" to "Son Eklenen Filmler",
-        "$mainUrl/yeni-eklenen-bolumler" to "Güncel Bölümler"
+        "$mainUrl/" to "Öne Çıkanlar & Trend",
+        "$mainUrl/diziler" to "Diziler",
+        "$mainUrl/filmler" to "Filmler",
+        "$mainUrl/yeni-eklenen-bolumler" to "Yeni Eklenen Bölümler"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = if (page > 1) "${request.data}?page=$page" else request.data
         val response = app.get(url, headers = defaultHeaders)
-        val html = response.text
+        val rawHtml = response.text
         val document = response.document
         val items = mutableListOf<SearchResponse>()
 
-        // 1. Next.js self.__next_f JSON verisinden poster ve başlıkları doğrudan çek (En güvenilir yöntem)
-        // Örn: {"t":"MobLand","yr":"2025 · Suç","r":"8.3","hasR":true,"img":"https://images.cdnhipter.xyz/...","href":"/dizi/mobland-dizi-izle"}
-        val nextDataUnescaped = html.replace("\\\"", "\"")
-        val jsonItemRegex = Regex("""\"t\":\"([^\"]+)\",[^}]*?\"img\":\"(https?:[^\"]+)\",[^}]*?\"href\":\"(\/(?:dizi|film)\/[^\"]+)\"""")
-        val jsonItemRegexAlt = Regex("""\"t\":\"([^\"]+)\",\"href\":\"(\/(?:dizi|film)\/[^\"]+)\",\"img\":\"(https?:[^\"]+)\"""")
+        // Next.js kaçış karakterlerini temizle
+        val cleanHtml = rawHtml
+            .replace("\\\"", "\"")
+            .replace("\\u0026", "&")
+            .replace("\\/", "/")
 
-        jsonItemRegex.findAll(nextDataUnescaped).forEach { match ->
-            val (title, img, href) = match.destructured
-            val fullUrl = fixUrl(href)
-            if (href.contains("/dizi/")) {
-                items.add(newTvSeriesSearchResponse(title, fullUrl, TvType.TvSeries) { this.posterUrl = img })
-            } else {
-                items.add(newMovieSearchResponse(title, fullUrl, TvType.Movie) { this.posterUrl = img })
-            }
-        }
+        // 1. JSON Bloklarından Çekim (trendBy, epsBy, feat, katalog listeleri)
+        // Örnek: {"t":"MobLand",...,"img":"https://images.cdnhipter.xyz/...","href":"/dizi/mobland-dizi-izle"}
+        val cardBlockRegex = Regex("""\{[^{}]*?\"t\":\"([^\"]+)\"[^{}]*?\}""")
+        cardBlockRegex.findAll(cleanHtml).forEach { match ->
+            val block = match.value
+            val title = Regex("""\"t\":\"([^\"]+)\"""").find(block)?.groupValues?.get(1) ?: return@forEach
+            val href = Regex("""\"href\":\"(\/(?:dizi|film)\/[^\"]+)\"""").find(block)?.groupValues?.get(1) ?: return@forEach
+            val img = Regex("""\"img\":\"(https?:[^\"]+)\"""").find(block)?.groupValues?.get(1)
 
-        jsonItemRegexAlt.findAll(nextDataUnescaped).forEach { match ->
-            val (title, href, img) = match.destructured
-            // Bölüm linkiyse ana dizi sayfasına çevir (/dizi/anne-yarisi/1-sezon/10-bolum -> /dizi/anne-yarisi-dizi-izle)
-            val cleanHref = if (href.contains("-bolum")) {
+            // Bölüm linkini dizi ana sayfasına dönüştür
+            val normalizedHref = if (href.contains("-bolum")) {
                 val slug = href.substringAfter("/dizi/").substringBefore("/")
                 "/dizi/$slug-dizi-izle"
             } else {
                 href
             }
-            val fullUrl = fixUrl(cleanHref)
-            if (cleanHref.contains("/dizi/")) {
-                items.add(newTvSeriesSearchResponse(title, fullUrl, TvType.TvSeries) { this.posterUrl = img })
-            } else {
-                items.add(newMovieSearchResponse(title, fullUrl, TvType.Movie) { this.posterUrl = img })
+
+            val fullUrl = fixUrl(normalizedHref)
+            val poster = img?.substringBefore("#") // #wtop gibi fragment'ları temizle
+
+            if (normalizedHref.contains("/dizi/")) {
+                items.add(newTvSeriesSearchResponse(title, fullUrl, TvType.TvSeries) {
+                    this.posterUrl = poster
+                })
+            } else if (normalizedHref.contains("/film/")) {
+                items.add(newMovieSearchResponse(title, fullUrl, TvType.Movie) {
+                    this.posterUrl = poster
+                })
             }
         }
 
-        // 2. HTML DOM üzerinden yedek tarama (a.pst, a.tc, a.fimg)
-        if (items.isEmpty()) {
-            document.select("a.pst, a.tc, a.fimg").forEach { el ->
-                val href = fixUrlNull(el.attr("href")) ?: return@forEach
-                val title = el.attr("aria-label")
-                    .removePrefix("1. sırada, ").removePrefix("2. sırada, ")
-                    .substringBefore(",").trim()
-                    .ifEmpty { el.selectFirst("span[style*='font-weight:700']")?.text()?.trim() }
-                    ?: return@forEach
+        // 2. HTML Kartlarından Yedek Çekim
+        document.select("a.pst, a.tc, a.fimg").forEach { el ->
+            val href = fixUrlNull(el.attr("href")) ?: return@forEach
+            val title = el.attr("aria-label")
+                .replace(Regex("""^\d+\.\s*sırada,\s*"""), "")
+                .substringBefore(",").trim()
+                .ifEmpty { el.selectFirst("span[style*='font-weight:700']")?.text()?.trim() }
+                ?: return@forEach
 
-                val imgEl = el.selectFirst("img")
-                val poster = fixUrlNull(imgEl?.attr("src")?.ifEmpty { imgEl.attr("data-dp-src") })
+            val imgEl = el.selectFirst("img")
+            val poster = fixUrlNull(
+                (imgEl?.attr("src")?.ifEmpty { imgEl.attr("data-dp-src") })?.substringBefore("#")
+            )
 
-                if (href.contains("/dizi/")) {
-                    items.add(newTvSeriesSearchResponse(title, href, TvType.TvSeries) { this.posterUrl = poster })
-                } else if (href.contains("/film/")) {
-                    items.add(newMovieSearchResponse(title, href, TvType.Movie) { this.posterUrl = poster })
-                }
+            if (href.contains("/dizi/")) {
+                items.add(newTvSeriesSearchResponse(title, href, TvType.TvSeries) { this.posterUrl = poster })
+            } else if (href.contains("/film/")) {
+                items.add(newMovieSearchResponse(title, href, TvType.Movie) { this.posterUrl = poster })
             }
         }
 
@@ -102,37 +119,28 @@ class DiziPalOrijinal : MainAPI() {
                 list = items.distinctBy { it.url },
                 isHorizontalImages = false
             ),
-            hasNext = page < 5 && items.isNotEmpty()
+            hasNext = page < 10 && items.isNotEmpty()
         )
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val response = app.get("$mainUrl/arama-yap?s=$encoded", headers = defaultHeaders)
-        val html = response.text.replace("\\\"", "\"")
-        val document = response.document
+        val cleanHtml = response.text.replace("\\\"", "\"").replace("\\/", "/")
         val results = mutableListOf<SearchResponse>()
 
-        // Next.js JSON verisinden arama sonuçlarını çek
-        val searchRegex = Regex("""\"t\":\"([^\"]+)\",\"href\":\"(\/(?:dizi|film)\/[^\"]+)\",\"img\":\"(https?:[^\"]+)\"""")
-        searchRegex.findAll(html).forEach { match ->
-            val (title, href, img) = match.destructured
+        val cardBlockRegex = Regex("""\{[^{}]*?\"t\":\"([^\"]+)\"[^{}]*?\}""")
+        cardBlockRegex.findAll(cleanHtml).forEach { match ->
+            val block = match.value
+            val title = Regex("""\"t\":\"([^\"]+)\"""").find(block)?.groupValues?.get(1) ?: return@forEach
+            val href = Regex("""\"href\":\"(\/(?:dizi|film)\/[^\"]+)\"""").find(block)?.groupValues?.get(1) ?: return@forEach
+            val img = Regex("""\"img\":\"(https?:[^\"]+)\"""").find(block)?.groupValues?.get(1)?.substringBefore("#")
+
             val fullUrl = fixUrl(href)
             if (href.contains("/dizi/")) {
                 results.add(newTvSeriesSearchResponse(title, fullUrl, TvType.TvSeries) { this.posterUrl = img })
-            } else {
+            } else if (href.contains("/film/")) {
                 results.add(newMovieSearchResponse(title, fullUrl, TvType.Movie) { this.posterUrl = img })
-            }
-        }
-
-        // DOM yedek
-        document.select("a.tc, a.pst").forEach { el ->
-            val href = fixUrlNull(el.attr("href")) ?: return@forEach
-            val title = el.attr("aria-label").substringBefore(",").trim().ifEmpty { el.text().trim() }
-            val poster = fixUrlNull(el.selectFirst("img")?.attr("src"))
-            if (title.isNotBlank()) {
-                val type = if (href.contains("/dizi/")) TvType.TvSeries else TvType.Movie
-                results.add(newMovieSearchResponse(title, href, type) { this.posterUrl = poster })
             }
         }
 
@@ -141,13 +149,14 @@ class DiziPalOrijinal : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         val response = app.get(url, headers = defaultHeaders)
-        val html = response.text
+        val cleanHtml = response.text.replace("\\\"", "\"").replace("\\/", "/")
         val document = response.document
 
         val title = document.selectFirst("h1#ds-h, h1")?.text()?.trim() ?: return null
         val poster = fixUrlNull(
             document.selectFirst(".hc1 img")?.attr("src")
-                ?: Regex("""https:\/\/file\.cdnhipter\.xyz\/images\/384\/576\/[^\"]+""").find(html)?.value
+                ?: Regex("""\"mjPoster\":\"(https?:[^\"]+)\"""").find(cleanHtml)?.groupValues?.get(1)
+                ?: Regex("""https:\/\/(?:file|images)\.cdnhipter\.xyz\/images\/[^\"]+poster[^\"]+""").find(cleanHtml)?.value
         )
         val description = document.selectFirst(".hc5 p")?.text()?.trim()
             ?: document.selectFirst("meta[name='description']")?.attr("content")
@@ -159,10 +168,9 @@ class DiziPalOrijinal : MainAPI() {
 
         if (url.contains("/dizi/")) {
             val episodes = mutableListOf<Episode>()
-            val unescapedHtml = html.replace("\\\"", "\"")
 
-            // HTML içindeki "seasons":[...] JSON bloğunu ayıkla
-            val seasonsMatch = Regex("""\"seasons\":(\[\{\"id\":.*?\}\]),\"(?:initialSeason|prev)\"""").find(unescapedHtml)
+            // Next.js JSON içindeki "seasons" dizisini ayrıştır
+            val seasonsMatch = Regex("""\"seasons\":(\[\{\"id\":.*?\}\]),\"(?:initialSeason|prev)\"""").find(cleanHtml)
             if (seasonsMatch != null) {
                 val parsedSeasons = AppUtils.tryParseJson<List<DizipalSeason>>(seasonsMatch.groupValues[1])
                 parsedSeasons?.forEach { season ->
@@ -179,7 +187,7 @@ class DiziPalOrijinal : MainAPI() {
                 }
             }
 
-            // Yedek: JSON-LD (application/ld+json) içinden bölümleri al
+            // Yedek: JSON-LD içinden bölümleri al
             if (episodes.isEmpty()) {
                 document.select("script[type='application/ld+json']").forEach { script ->
                     val data = script.data()
@@ -228,30 +236,59 @@ class DiziPalOrijinal : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val response = app.get(data, headers = defaultHeaders)
-        val html = response.text.replace("\\\"", "\"")
+        val cleanHtml = response.text.replace("\\\"", "\"").replace("\\/", "/")
 
-        // Sayfadaki tüm dil/oynatıcı alternatiflerini (?player=...) topla
+        var foundAny = false
+
+        // 1. Önce doğrudan HTML içindeki şifreli 'enc' & 'k' verisini çözmeyi dene (Bot duvarı yoksa anında çalışır)
         val pageUrls = mutableListOf(data)
-        Regex("""\"href\":\"(\/[^\"]+\?player=[a-f0-9]+)\"""").findAll(html).forEach {
+        Regex("""\"href\":\"(\/[^\"]+\?player=[a-f0-9]+)\"""").findAll(cleanHtml).forEach {
             pageUrls.add(fixUrl(it.groupValues[1]))
         }
 
         for (pageUrl in pageUrls.distinct()) {
-            val pageHtml = if (pageUrl == data) html else app.get(pageUrl, headers = defaultHeaders).text.replace("\\\"", "\"")
+            val pageHtml = if (pageUrl == data) cleanHtml
+            else app.get(pageUrl, headers = defaultHeaders).text.replace("\\\"", "\"").replace("\\/", "/")
 
-            // 1. Yöntem: Bölüm sayfasındaki "enc" & "k" şifresini çözerek player iframe URL'sine ulaş
             val encMatch = Regex("""\"enc\":\{\"ciphertext\":\"([^\"]+)\",\"iv\":\"([^\"]+)\",\"salt\":\"([^\"]+)\"\},\"k\":\"([^\"]+)\"""").find(pageHtml)
             if (encMatch != null) {
                 val (ciphertext, iv, salt, key) = encMatch.destructured
                 val playerUrl = decryptCryptoJsAes(ciphertext, iv, salt, key)
                 if (!playerUrl.isNullOrBlank()) {
                     loadExtractor(playerUrl, pageUrl, subtitleCallback, callback)
+                    foundAny = true
                 }
             }
+        }
 
-            // 2. Yöntem: HTML içinde doğrudan dplayer linki varsa yakala
-            Regex("""https?:\/\/[a-z0-9-]+\.dplayer\d+\.[a-z]+\/[^\s\"'<>]+""").findAll(pageHtml).forEach {
-                loadExtractor(it.value, pageUrl, subtitleCallback, callback)
+        // 2. Eğer "Doğrulama · DiziPAL" engeli nedeniyle enc bulunamadıysa WebViewResolver ile dplayer veya m3u8 yakala
+        if (!foundAny || cleanHtml.contains("Doğrulama · DiziPAL")) {
+            val resolver = WebViewResolver(
+                interceptUrl = Regex("""(dplayer\d+\.[a-z]+|nm\.php|\.m3u8)"""),
+                additionalUrls = listOf(Regex("""nsub\.php""")),
+                useOkhttp = false,
+                timeout = 25_000L
+            )
+
+            val intercepted = app.get(
+                url = data,
+                headers = defaultHeaders,
+                interceptor = resolver
+            )
+
+            val caughtUrl = intercepted.url
+            if (caughtUrl.contains("dplayer")) {
+                loadExtractor(caughtUrl, data, subtitleCallback, callback)
+            } else if (caughtUrl.contains("nm.php") || caughtUrl.contains(".m3u8")) {
+                M3u8Helper.generateM3u8(
+                    source = "DiziPal",
+                    streamUrl = caughtUrl,
+                    referer = data,
+                    headers = mapOf(
+                        "Referer" to data,
+                        "User-Agent" to userAgent
+                    )
+                ).forEach(callback)
             }
         }
 
