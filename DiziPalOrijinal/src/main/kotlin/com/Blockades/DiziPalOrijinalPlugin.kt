@@ -5,9 +5,9 @@ import com.lagradost.cloudstream3.plugins.Plugin
 import android.content.Context
 
 @CloudstreamPlugin
-class DizipalPlugin : Plugin() {
+class DiziPalOrijinalPlugin : Plugin() {
     override fun load(context: Context) {
-        registerMainAPI(Dizipal())
+        registerMainAPI(DiziPalOrijinal())
         registerExtractorAPI(DPlayerExtractor())
     }
 }
