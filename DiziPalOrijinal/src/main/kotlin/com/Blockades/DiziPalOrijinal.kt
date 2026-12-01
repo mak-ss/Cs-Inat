@@ -1,5 +1,6 @@
 package com.Blockades
 
+import android.util.Log
 import com.Blockades.common.pichiveSign
 import com.Blockades.common.pbkdf2AesCbcDecrypt
 import com.Blockades.common.Settings
@@ -30,6 +31,7 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
@@ -70,13 +72,83 @@ class DiziPalOrijinal : MainAPI() {
         "$mainUrl/platform-bolumler/disneyplus" to "Disney+",
     ).filter { Settings.rowEnabled(it.name) }
 
+    // ================================================================ ANA SAYFA
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val paged = request.data in pagedSections
         val url = if (paged && page > 1) "${request.data}?page=$page" else request.data
         val doc = app.get(url, headers = uaHeaders).document
-        val items = doc.select("a.tc[href]").mapNotNull { it.toCard() }.distinctBy { it.url }
+        val items = mutableListOf<SearchResponse>()
+
+        // 1. Ana kartlar (a.tc)
+        doc.select("a.tc[href]").forEach { el ->
+            el.toCard()?.let { res ->
+                if (items.none { it.url == res.url }) items.add(res)
+            }
+        }
+
+        // 2. Bölüm kartları (a.ecl) — güncel bölümler listesi
+        doc.select("a.ecl[href]").forEach { el ->
+            val href = fixUrlNull(el.attr("href")) ?: return@forEach
+            if (!href.contains("/bolum/")) return@forEach
+            val label = el.attr("aria-label")
+            val title = label.substringBefore(",").trim().ifBlank { null }
+                ?: el.parent()?.selectFirst("span.tn")?.text()?.trim()?.ifBlank { null }
+                ?: return@forEach
+            val img = el.parent()?.selectFirst("img") ?: el.selectFirst("img")
+            val poster = img?.attr("src")?.ifEmpty { null } ?: img?.attr("data-src")
+            if (items.none { it.url == href }) {
+                items.add(newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                    this.posterUrl = poster
+                })
+            }
+        }
+
+        // 3. Fallback — başka kart varsa
+        if (items.isEmpty()) {
+            doc.select("a[href*='/series/'], a[href*='/movies/'], a[href*='/bolum/']").forEach { el ->
+                el.toCard()?.let { res ->
+                    if (items.none { it.url == res.url }) items.add(res)
+                }
+            }
+        }
+
         return newHomePageResponse(request.name, items, hasNext = paged && items.isNotEmpty())
     }
+
+    private fun Element.toCard(): SearchResponse? {
+        val href = fixUrlNull(attr("href")) ?: return null
+        val isSeries = href.contains("/series/") || href.contains("/bolum/")
+        if (!isSeries && !href.contains("/movies/")) return null
+
+        // Yeni HTML: başlık class'sız span içinde; eski HTML: span.tt / span.ft1 / span.tn
+        val title = selectFirst("span.tt")?.text()?.trim()?.ifBlank { null }
+            ?: selectFirst("span.ft1")?.text()?.trim()?.ifBlank { null }
+            ?: selectFirst("span.tn")?.text()?.trim()?.ifBlank { null }
+            ?: select("span").lastOrNull()?.selectFirst("span")?.text()?.trim()?.ifBlank { null }
+            ?: attr("aria-label").substringBefore(',').trim().ifBlank { null }
+            ?: return null
+
+        // Poster: src veya data-src
+        val imgEl = selectFirst("img")
+        val poster = imgEl?.attr("src")?.ifEmpty { null }
+            ?: imgEl?.attr("data-src")?.ifEmpty { null }
+        val year = YEAR.find(text())?.value?.toIntOrNull()
+
+        return if (isSeries) {
+            newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        } else {
+            newMovieSearchResponse(title, href, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        }
+    }
+
+    // ================================================================ ARAMA
 
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
@@ -96,11 +168,45 @@ class DiziPalOrijinal : MainAPI() {
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
+    private fun JSONObject.toSearchResult(): SearchResponse? {
+        val slug = optString("used_slug").trim().trimStart('/')
+        if (slug.isEmpty()) return null
+        val title = optString("object_name").trim().takeIf { it.isNotEmpty() } ?: return null
+
+        val url = "$mainUrl/$slug"
+        val poster = directImage(optString("object_poster_url"))
+        val year = optString("object_release_year").toIntOrNull()?.takeIf { it in 1900..2100 }
+        val score = Score.from10(optString("object_related_imdb_point").takeIf { it != "0" })
+
+        return if (optString("used_type").equals("Series", ignoreCase = true)) {
+            newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+                this.score = score
+            }
+        } else {
+            newMovieSearchResponse(title, url, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
+                this.score = score
+            }
+        }
+    }
+
+    /** Arama servisi görselleri ampproject önbelleğinden verir; gerçek adres `/i/s/` sonrasındadır. */
+    private fun directImage(url: String): String? {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("http")) return null
+        return if (IMAGE_PROXY in trimmed) "https://" + trimmed.substringAfter(IMAGE_PROXY) else trimmed
+    }
+
+    // ================================================================ DETAY
+
     override suspend fun load(url: String): LoadResponse? {
         val pageUrl = httpsUrl(url)
         val doc = runCatching { app.get(pageUrl, headers = uaHeaders).document }.getOrNull()
             ?: throw ErrorLoadingException("$name: içerik sayfası yüklenemedi. $REPORT_HINT")
-        val isSeries = pageUrl.contains("/series/")
+        val isSeries = pageUrl.contains("/series/") || pageUrl.contains("/bolum/")
         val ld = jsonLd(doc, if (isSeries) "TVSeries" else "Movie")
         val title = ld?.optString("name")?.trim()?.takeIf { it.isNotEmpty() }
             ?: doc.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotEmpty() }
@@ -135,94 +241,6 @@ class DiziPalOrijinal : MainAPI() {
         }
     }
 
-    override suspend fun loadLinks(
-        data: String,
-        isCasting: Boolean,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
-    ): Boolean {
-        val links: (ExtractorLink) -> Unit = { if (Settings.qualityAllowed(it.quality)) callback(it) }
-        val subtitles: (SubtitleFile) -> Unit = { if (Settings.subtitleAllowed(it.lang)) subtitleCallback(it) }
-
-        val pageUrl = httpsUrl(data)
-        val pageHtml = runCatching { app.get(pageUrl, headers = uaHeaders, referer = "$mainUrl/").text }
-            .getOrNull()
-            ?: throw ErrorLoadingException("$name: bölüm sayfası yüklenemedi. $REPORT_HINT")
-
-        val playerUrl = decryptEmbed(pageHtml)
-            ?: throw ErrorLoadingException("$name: oynatıcı adresi çözülemedi. $REPORT_HINT")
-        val playerHtml = runCatching { app.get(playerUrl, headers = uaHeaders, referer = pageUrl).text }
-            .getOrNull()
-            ?: throw ErrorLoadingException("$name: oynatıcı sayfası yüklenemedi. $REPORT_HINT")
-
-        val found = npLinks(playerHtml, playerUrl, links, subtitles) ||
-            dplayerLinks(playerHtml, playerUrl, links)
-
-        if (!found) throw ErrorLoadingException("$name: oynatılabilir kaynak bulunamadı. $REPORT_HINT")
-        return true
-    }
-
-    // ---------------------------------------------------------------- listing
-
-    private fun Element.toCard(): SearchResponse? {
-        val href = fixUrlNull(attr("href")) ?: return null
-        val isSeries = href.contains("/series/")
-        if (!isSeries && !href.contains("/movies/")) return null
-
-        val title = selectFirst("span.tt")?.text()?.trim()?.ifBlank { null }
-            ?: selectFirst("span.ft1")?.text()?.trim()?.ifBlank { null }
-            ?: attr("aria-label").substringBefore(',').trim().ifBlank { null }
-            ?: return null
-        val poster = selectFirst("img[src^=http]")?.attr("src")
-        val year = YEAR.find(text())?.value?.toIntOrNull()
-
-        return if (isSeries) {
-            newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
-                this.posterUrl = poster
-                this.year = year
-            }
-        } else {
-            newMovieSearchResponse(title, href, TvType.Movie) {
-                this.posterUrl = poster
-                this.year = year
-            }
-        }
-    }
-
-    private fun JSONObject.toSearchResult(): SearchResponse? {
-        val slug = optString("used_slug").trim().trimStart('/')
-        if (slug.isEmpty()) return null
-        val title = optString("object_name").trim().takeIf { it.isNotEmpty() } ?: return null
-
-        val url = "$mainUrl/$slug"
-        val poster = directImage(optString("object_poster_url"))
-        val year = optString("object_release_year").toIntOrNull()?.takeIf { it in 1900..2100 }
-        val score = Score.from10(optString("object_related_imdb_point").takeIf { it != "0" })
-
-        return if (optString("used_type").equals("Series", ignoreCase = true)) {
-            newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
-                this.posterUrl = poster
-                this.year = year
-                this.score = score
-            }
-        } else {
-            newMovieSearchResponse(title, url, TvType.Movie) {
-                this.posterUrl = poster
-                this.year = year
-                this.score = score
-            }
-        }
-    }
-
-    /** Arama servisi görselleri ampproject önbelleğinden verir; gerçek adres `/i/s/` sonrasındadır. */
-    private fun directImage(url: String): String? {
-        val trimmed = url.trim()
-        if (!trimmed.startsWith("http")) return null
-        return if (IMAGE_PROXY in trimmed) "https://" + trimmed.substringAfter(IMAGE_PROXY) else trimmed
-    }
-
-    // ------------------------------------------------------------------ künye
-
     private fun episodesOf(doc: Document, ld: JSONObject?): List<Episode> {
         val episodes = LinkedHashMap<String, Episode>()
 
@@ -242,7 +260,6 @@ class DiziPalOrijinal : MainAPI() {
             }
         }
 
-        // ld+json kırpılırsa sayfadaki /bolum/<slug>-<S>x<E> bağlantıları aynı listeyi verir.
         if (episodes.isEmpty()) {
             doc.select("a[href*='/bolum/']").forEach { anchor ->
                 val episodeUrl = httpsUrl(anchor.attr("href").substringBefore('?'))
@@ -266,9 +283,10 @@ class DiziPalOrijinal : MainAPI() {
                 ?.takeIf { it.optString("@type") == type }
         }
 
-    /** Dizi sayfası künye görseli olarak backdrop taşır; afiş `…/tv/poster/…` yolundan gelir. */
     private fun posterOf(doc: Document, ld: JSONObject?): String? =
         doc.selectFirst("img[src*=/poster/]")?.attr("src")?.takeIf { it.startsWith("http") }
+            ?: doc.selectFirst("img[src*=/backdrop/]")?.attr("src")?.takeIf { it.startsWith("http") }
+            ?: doc.selectFirst("img[src^=http]")?.attr("src")
             ?: ld?.optString("image")?.takeIf { it.startsWith("http") }
 
     private fun yearOf(ld: JSONObject?): Int? =
@@ -280,7 +298,6 @@ class DiziPalOrijinal : MainAPI() {
             .filter { it.isNotEmpty() }
             .distinct()
 
-    /** Detay sayfasındaki "Benzer diziler"/"Benzer filmler" şeridi (`ds-ben` / `df-ben`). */
     private fun recommendationsOf(doc: Document, isSeries: Boolean): List<SearchResponse> {
         val section = if (isSeries) "ds-ben" else "df-ben"
         return doc.select("section[aria-labelledby='$section'] a.tc[href]")
@@ -293,18 +310,94 @@ class DiziPalOrijinal : MainAPI() {
             .mapNotNull { it.optString("name").trim().takeIf(String::isNotEmpty) }
             .takeIf { it.isNotEmpty() }
 
-    /** ISO-8601 süre (`PT1H46M`) → dakika. */
     private fun minutes(iso: String?): Int? {
         val match = ISO_DURATION.find(iso.orEmpty()) ?: return null
         val total = (match.groupValues[1].toIntOrNull() ?: 0) * 60 + (match.groupValues[2].toIntOrNull() ?: 0)
         return total.takeIf { it > 0 }
     }
 
-    // --------------------------------------------------------------- oynatıcı
+    // ================================================================ OYNATICI
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val links: (ExtractorLink) -> Unit = { if (Settings.qualityAllowed(it.quality)) callback(it) }
+        val subtitles: (SubtitleFile) -> Unit = { if (Settings.subtitleAllowed(it.lang)) subtitleCallback(it) }
+
+        val pageUrl = httpsUrl(data)
+        val pageHtml = runCatching { app.get(pageUrl, headers = uaHeaders, referer = "$mainUrl/").text }
+            .getOrNull()
+            ?: throw ErrorLoadingException("$name: bölüm sayfası yüklenemedi. $REPORT_HINT")
+
+        Log.d("DiziPal", "Bölüm HTML uzunluğu: ${pageHtml.length}")
+        Log.d("DiziPal", "Bölüm HTML'de NP_CONFIG var mı: ${pageHtml.contains("NP_CONFIG")}")
+        Log.d("DiziPal", "Bölüm HTML'de ciphertext var mı: ${pageHtml.contains("ciphertext")}")
+        Log.d("DiziPal", "Bölüm HTML'de iframe var mı: ${pageHtml.contains("<iframe")}")
+
+        // YOL 1: Bölüm sayfasında doğrudan NP_CONFIG varsa
+        if (npLinks(pageHtml, pageUrl, links, subtitles)) {
+            Log.d("DiziPal", "YOL 1 başarılı: NP_CONFIG bölüm sayfasında")
+            return true
+        }
+
+        // YOL 2: Bölüm sayfasında doğrudan openPlayer(blob) varsa
+        if (dplayerLinks(pageHtml, pageUrl, links)) {
+            Log.d("DiziPal", "YOL 2 başarılı: openPlayer bölüm sayfasında")
+            return true
+        }
+
+        // YOL 3: enc bloğunu çöz → oynatıcı URL'i
+        val playerUrl = decryptEmbed(pageHtml)
+        if (playerUrl != null) {
+            Log.d("DiziPal", "Çözülen oynatıcı URL: $playerUrl")
+            val playerHtml = runCatching { app.get(playerUrl, headers = uaHeaders, referer = pageUrl).text }
+                .getOrNull()
+            if (playerHtml != null) {
+                Log.d("DiziPal", "Oynatıcı HTML'de NP_CONFIG var mı: ${playerHtml.contains("NP_CONFIG")}")
+                if (npLinks(playerHtml, playerUrl, links, subtitles)) {
+                    Log.d("DiziPal", "YOL 3a başarılı: NP_CONFIG oynatıcıda")
+                    return true
+                }
+                if (dplayerLinks(playerHtml, playerUrl, links)) {
+                    Log.d("DiziPal", "YOL 3b başarılı: openPlayer oynatıcıda")
+                    return true
+                }
+            }
+        } else {
+            Log.e("DiziPal", "enc bloğu çözülemedi (ciphertext/iv/salt/k eksik)")
+        }
+
+        // YOL 4: Bölüm sayfasında statik iframe varsa
+        val doc = Jsoup.parse(pageHtml)
+        val iframeSrc = doc.selectFirst("iframe")?.attr("src")
+            ?: doc.selectFirst("iframe[data-src]")?.attr("data-src")
+        if (!iframeSrc.isNullOrBlank()) {
+            var purl = iframeSrc
+            if (purl.startsWith("//")) purl = "https:$purl"
+            else if (!purl.startsWith("http")) purl = "https://$purl"
+            Log.d("DiziPal", "Statik iframe URL: $purl")
+            val ph = runCatching { app.get(purl, headers = uaHeaders, referer = pageUrl).text }.getOrNull()
+            if (ph != null) {
+                if (npLinks(ph, purl, links, subtitles)) {
+                    Log.d("DiziPal", "YOL 4a başarılı: NP_CONFIG iframe'de")
+                    return true
+                }
+                if (dplayerLinks(ph, purl, links)) {
+                    Log.d("DiziPal", "YOL 4b başarılı: openPlayer iframe'de")
+                    return true
+                }
+            }
+        }
+
+        Log.e("DiziPal", "Hiçbir yoldan kaynak bulunamadı!")
+        throw ErrorLoadingException("$name: oynatılabilir kaynak bulunamadı. $REPORT_HINT")
+    }
 
     /**
      * Sayfadaki `enc` bloğunu ve aynı sayfada üretilen parolayı (`k`) çözerek oynatıcı adresini verir.
-     * Parola istek başına değiştiği için sayfadan okunur; sabit kopya tutulmaz.
      */
     private fun decryptEmbed(html: String): String? {
         val fields = ENC_FIELD.findAll(html).groupBy({ it.groupValues[1] }) { it.groupValues[2] }
@@ -330,7 +423,6 @@ class DiziPalOrijinal : MainAPI() {
             ?: return false
 
         config.optJSONArray("subtitles").objects().forEach { track ->
-            // Yeni oynatıcı altyazıyı `tok` ile verir (`nsub.php?v=`); eski yük `url` taşır.
             val url = track.optString("url").takeIf { it.startsWith("http") }?.let { pichiveSign(playerHtml, it) }
                 ?: track.optString("tok").takeIf { it.isNotEmpty() }
                     ?.let { pichiveSign(playerHtml, "${ORIGIN.find(playerUrl)?.value.orEmpty()}/nsub.php?v=$it") }
@@ -345,7 +437,8 @@ class DiziPalOrijinal : MainAPI() {
 
         var found = false
         config.optJSONArray("sources").objects().forEach { source ->
-            val master = source.optString("master").takeIf { it.startsWith("http") }?.let { pichiveSign(playerHtml, it) } ?: return@forEach
+            val master = source.optString("master").takeIf { it.startsWith("http") }
+                ?.let { pichiveSign(playerHtml, it) } ?: return@forEach
             val label = source.optString("title").trim().ifEmpty { "Kaynak" }
             emitPlaylist(master, playerUrl, label, emit)
             found = true
@@ -383,7 +476,6 @@ class DiziPalOrijinal : MainAPI() {
         return found
     }
 
-    /** HLS master'ı varyantlarına ayırır; tek varyant kaldıysa master olduğu gibi verilir. */
     private suspend fun emitPlaylist(
         masterUrl: String,
         referer: String,
@@ -404,7 +496,6 @@ class DiziPalOrijinal : MainAPI() {
         }
     }
 
-    /** Master'daki `#EXT-X-STREAM-INF` bloklarını (yükseklik, adres) çiftlerine çevirir. */
     private fun parseVariants(playlist: String): List<Pair<Int, String>> {
         if (!playlist.startsWith("#EXTM3U") ||
             playlist.contains("TYPE=AUDIO", ignoreCase = true) ||
@@ -433,9 +524,8 @@ class DiziPalOrijinal : MainAPI() {
             this.headers = uaHeaders
         }
 
-    // ------------------------------------------------------------------ ortak
+    // ================================================================ ORTAK
 
-    /** `window.NP_CONFIG = {…}` gövdesini süslü parantez sayarak çıkarır (string içindekiler atlanır). */
     private fun objectAt(html: String, from: Int): String? {
         if (from < 0 || from >= html.length || html[from] != '{') return null
         var depth = 0
@@ -482,12 +572,10 @@ class DiziPalOrijinal : MainAPI() {
         if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
 
     companion object {
-        /** Ana sayfa satırları; ayarlardan kapatılabilir. */
         val ROWS = listOf(
             "Yeni Diziler", "Yeni Filmler", "Trendler", "Keşfet",
             "Netflix", "Amazon Prime", "Disney+",
         )
-        /** Oynatıcı CDN'i (Cloudflare) Chrome tarzı UA'lara TLS'ten bağımsız 403 verir; Firefox UA geçer. */
         private const val UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
         private const val REPORT_HINT =
@@ -500,11 +588,6 @@ class DiziPalOrijinal : MainAPI() {
         private val RESOLUTION = Regex("""RESOLUTION=\d+x(\d+)""")
         private val OPEN_PLAYER = Regex("""openPlayer\s*\(\s*['"]([^'"]+)""")
         private val ORIGIN = Regex("""^https?://[^/]+""")
-
-        /**
-         * Sayfa yükündeki alanlar RSC kaçışıyla (`\"ciphertext\":\"…\"`) gelir; 0-3 ters bölü
-         * kabul edilir. Parola `k` anahtarında durur ve görseller gibi aynı yükte tekrarlanır.
-         */
         private val ENC_FIELD = Regex("""\\{0,3}"(ciphertext|iv|salt|k)\\{0,3}":\\{0,3}"([^"\\]+)""")
     }
 }
