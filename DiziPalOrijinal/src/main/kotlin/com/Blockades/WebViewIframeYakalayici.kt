@@ -6,7 +6,6 @@ import android.os.Looper
 import android.util.Log
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import com.lagradost.cloudstream3.app
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
@@ -14,11 +13,17 @@ object WebViewIframeYakalayici {
 
     /**
      * Verilen URL'i WebView'de açar, JavaScript'in çalışmasını bekler,
-     * oluşan ilk <iframe>'in src'sini döndürür.
+     * oluşan ilk <iframe>'in src'sini (veya script içindeki dplayer URL'ini) döndürür.
      * Bulamazsa null döner.
      */
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun yakala(url: String, timeoutMs: Long = 20000L): String? {
+        val ctx = WebViewVekili.getContext()
+        if (ctx == null) {
+            Log.e("DiziPal", "WebViewIframeYakalayici: Context yok! (Plugin load edilmemiş?)")
+            return null
+        }
+
         return suspendCancellableCoroutine { cont ->
             var finished = false
             var webView: WebView? = null
@@ -35,7 +40,7 @@ object WebViewIframeYakalayici {
 
             handler.post {
                 try {
-                    webView = WebView(app).apply {
+                    webView = WebView(ctx).apply {
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.databaseEnabled = true
@@ -53,11 +58,10 @@ object WebViewIframeYakalayici {
                                         (function(){
                                             var f = document.querySelector('iframe');
                                             if (f && f.src) return f.src;
-                                            // iframe yoksa script'lerde URL ara
                                             var scripts = document.querySelectorAll('script');
                                             for (var i=0;i<scripts.length;i++){
                                                 var t = scripts[i].textContent || '';
-                                                var m = t.match(/https?:\\/\\/[^"']*dplayer[^"']*/);
+                                                var m = t.match(/https?:\/\/[^"']*dplayer[^"']*/);
                                                 if (m) return m[0];
                                             }
                                             return '';
@@ -83,7 +87,6 @@ object WebViewIframeYakalayici {
                 }
             }
 
-            // Zaman aşımı
             handler.postDelayed({ bitir(null) }, timeoutMs)
 
             cont.invokeOnCancellation {
