@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.NiceResponse
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.jsoup.nodes.Document
@@ -107,7 +108,11 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     // ---------------------------------------------------------------------
-    // Doğrulama
+    // Doğrulama — GÜÇLENDİRİLDİ
+    // 1) WebView ile sayfayı aç, çerezlerin yazılmasını bekle
+    // 2) Birden fazla deneme (3x)
+    // 3) Her denemede çerezleri yeniden oku
+    // 4) _bc meta çerezini doğrudan kontrol et
     // ---------------------------------------------------------------------
     private suspend fun dogrula(url: String, force: Boolean = false): Boolean = dogrulamaKilidi.withLock {
         if (!force && System.currentTimeMillis() - sonDogrulama < 45_000L && dogrulamaBasarili) {
@@ -118,40 +123,53 @@ class DiziPalOrijinal : MainAPI() {
         diag("DOĞRULAMA", "başladı url=$url force=$force")
         diagCerezler("öncesi", tarayiciCerezleri(url) + tarayiciCerezleri(mainUrl))
 
-        val wvSonuc = runCatching {
-            WebViewResolver(
-                interceptUrl = Regex("""(/ajax-player-config|\.m3u8|/cdn-cgi/challenge-platform/)"""),
-                userAgent    = USER_AGENT,
-                useOkhttp    = false,
-                timeout      = 30_000L
-            ).resolveUsingWebView(url, referer = "${mainUrl}/")
+        var basarili = false
+
+        // En fazla 3 deneme
+        for (deneme in 1..3) {
+            diag("DOĞRULAMA", "deneme #$deneme başlıyor")
+
+            // WebView ile sayfayı aç — doğrulama sayfasından çıkması için uzun timeout
+            runCatching {
+                WebViewResolver(
+                    interceptUrl = Regex("""(/ajax-player-config|\.m3u8|/cdn-cgi/challenge-platform/)"""),
+                    userAgent    = USER_AGENT,
+                    useOkhttp    = false,
+                    timeout      = 45_000L
+                ).resolveUsingWebView(url, referer = "${mainUrl}/")
+            }.onFailure { diag("DOĞRULAMA", "deneme #$deneme WebView HATA » ${it.message}") }
+             .onSuccess { diag("DOĞRULAMA", "deneme #$deneme WebView OK » yakalanan=${it.first?.url}") }
+
+            // Çerezlerin oturması için bekle
+            delay(2_500L)
+
+            val cerezler = tarayiciCerezleri(url) + tarayiciCerezleri(mainUrl)
+            if (cerezler.isNotEmpty()) dogrulamaCerezleri = cerezler
+            diagCerezler("deneme#$deneme", cerezler)
+
+            // cf_clearance veya _bc çerezi varsa başarılı say
+            val cfVar = cerezler.keys.any { it.contains("cf_clearance") }
+            val bcVar = cerezler.keys.any { it.contains("_bc") }
+            diag("DOĞRULAMA", "deneme #$deneme cf_clearance=$cfVar _bc=$bcVar")
+
+            if (cfVar || bcVar) {
+                basarili = true
+                diag("DOĞRULAMA", "deneme #$deneme BAŞARILI (cf=$cfVar bc=$bcVar)")
+                break
+            }
+
+            // Çerez yoksa kısa bekle, tekrar dene
+            delay(1_500L)
         }
 
-        wvSonuc.onFailure { diag("DOĞRULAMA", "WebView HATA » ${it.message}") }
-        wvSonuc.onSuccess { diag("DOĞRULAMA", "WebView OK » yakalanan=${it.first?.url}") }
-
-        val cerezler = tarayiciCerezleri(url) + tarayiciCerezleri(mainUrl)
-        if (cerezler.isNotEmpty()) dogrulamaCerezleri = cerezler
         sonDogrulama      = System.currentTimeMillis()
-        dogrulamaBasarili = cerezler.isNotEmpty()
+        dogrulamaBasarili = basarili
 
-        diagCerezler("sonrası", cerezler)
-        diag("DOĞRULAMA", "sonuç başarılı=$dogrulamaBasarili çerez=${cerezler.size}")
-
-        dogrulamaBasarili
+        diag("DOĞRULAMA", "sonuç başarılı=$basarili çerez=${dogrulamaCerezleri.size}")
+        basarili
     }
 
-    private var uyarildi = false
-    private fun dogrulamaUyarisi() {
-        if (uyarildi) return
-        uyarildi = true
-        runCatching {
-            CommonActivity.showToast(
-                "DiziPal: doğrulama geçilemedi. Telefonda Ayarlar → Özel DNS → dns.google yapıp tekrar deneyin.",
-                1
-            )
-        }
-    }
+    // DNS uyarısı kaldırıldı — dogrulamaUyarisi fonksiyonu yok
 
     // ---------------------------------------------------------------------
     // Sayfa getir
@@ -246,7 +264,7 @@ class DiziPalOrijinal : MainAPI() {
     override suspend fun load(url: String): LoadResponse? {
         if (url.contains("/film/")) {
             val document = sayfaGetir(url).document
-            if (document.engelSayfasi()) { dogrulamaUyarisi(); return null }
+            if (document.engelSayfasi()) return null  // DNS uyarısı kaldırıldı
             return loadMovie(url, document)
         }
         if (!url.contains("/bolum/")) return loadSeries(url, sayfaGetir(url).document)
@@ -337,7 +355,7 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     // ---------------------------------------------------------------------
-    // loadLinks — [DIAG] her adımda log
+    // loadLinks — [DIAG]
     // ---------------------------------------------------------------------
     override suspend fun loadLinks(
         data: String,
@@ -383,7 +401,6 @@ class DiziPalOrijinal : MainAPI() {
                     return handleResolved(yakalanan, data, subtitleCallback, callback)
                 }
                 diag("ADIM2-ENGEL", "WebView geçerli kaynak yakalayamadı → BAŞARISIZ")
-                dogrulamaUyarisi()
                 return false
             }
         }
@@ -481,8 +498,7 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     // ---------------------------------------------------------------------
-    // WebView yedekleme — DERLEME HATASI GİDERİLDİ
-    // second alanına erişim kaldırıldı, sadece first.url kullanılıyor
+    // WebView yedekleme
     // ---------------------------------------------------------------------
     private suspend fun webViewFallback(
         pageUrl: String,
@@ -502,7 +518,6 @@ class DiziPalOrijinal : MainAPI() {
         }
         resolved.onFailure { diag("ADIM5-WEBVIEW", "HATA » ${it.message}") }
 
-        // Sadece first.url güvenli — second alanının tipi sürüme bağlı, derlemeyi kırıyor
         val yakalananUrl = resolved.getOrNull()?.first?.url?.toString()
         diag("ADIM5-WEBVIEW", "ana yakalanan » $yakalananUrl")
 
