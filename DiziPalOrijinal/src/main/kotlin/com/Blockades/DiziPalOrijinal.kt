@@ -1,15 +1,15 @@
-// ! Bu araç @keyiflerolsun tarafından | @KekikAkademi için yazılmıştır.
-
 package com.Blockades
 
-import android.util.Log
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
-import com.fasterxml.jackson.module.kotlin.readValue
+import com.Blockades.common.pichiveSign
+import android.util.Base64
 import com.lagradost.cloudstream3.Episode
+import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.Score
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
@@ -24,586 +24,487 @@ import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import okhttp3.Interceptor
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
+import com.Blockades.common.pbkdf2AesCbcDecrypt
 import org.json.JSONArray
 import org.json.JSONObject
-import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
-class DiziPalOrijinal : MainAPI() {
-    override var mainUrl              = "https://dizipal1600.com"
-    override var name                 = "DiziPal Orijinal"
-    override val hasMainPage          = true
-    override var lang                 = "tr"
-    override val hasQuickSearch       = true
-    override val supportedTypes       = setOf(TvType.TvSeries, TvType.Movie)
+/**
+ * DiziPal — dizipal1595.com (Next.js arayüzü, Türkçe dizi + film, platform bölümleri).
+ *
+ * Arama `POST /api/mj` JSON servisine gider (`action=searchContent`). Liste ve detay sayfaları
+ * sunucu tarafında render edilir; künye `application/ld+json` (TVSeries/Movie) bloğundadır.
+ *
+ * Oynatıcı zinciri: bölüm/film sayfası RSC yükünde `enc` (ciphertext/iv/salt) ve aynı yükte
+ * sayfa başına üretilen `k` parolası taşınır. PBKDF2-HMAC-SHA512(999) + AES-256-CBC çözümü
+ * `//<host>.dplayer82.site/(iframe|multiplayer).php?v=…` adresini verir. İki oynatıcı ailesi var:
+ *  - `NP_CONFIG` (iframe.php): `sources[].master` doğrudan HLS master; `subtitles[].url` WebVTT.
+ *  - `openPlayer(blob)` (multiplayer.php): `/source2.php?v=blob` JSON'u m3u8 dosya yolları verir.
+ * Her iki CDN de isteklerde oynatıcı sayfasını `Referer` olarak şart koşar.
+ */
+class DiziPal : MainAPI() {
+    override var mainUrl = "https://dizipal1595.com"
+    override var name = "DiziPal"
+    override var lang = "tr"
+    override val hasMainPage = true
+    override val hasQuickSearch = true
+    override val supportedTypes = setOf(TvType.TvSeries, TvType.Movie)
 
-    override var sequentialMainPage            = false
-    override var sequentialMainPageDelay       = 150L
-    override var sequentialMainPageScrollDelay = 150L
+    // Oynatıcı CDN'i (aşağıdaki UA sabitinin yorumu) Chrome UA'ya 403 verdiği için tüm
+    // istekler Firefox UA ile gider; browserHeaders (Chrome/130) burada bilinçli kullanılmaz.
+    private val uaHeaders get() = mapOf("user-agent" to UA, "Accept-Language" to "tr-TR,tr;q=0.9")
 
-    private val interceptor by lazy { TarayiciGetir.Yakalayici() }
+    /** Yalnız bu iki bölüm `?page=N` ile sayfalanıyor; diğerleri tek istekte tüm listeyi verir. */
+    private val pagedSections = setOf("$mainUrl/yabanci-dizi-izle", "$mainUrl/film-izle")
 
-    override val mainPage = mainPageOf(
-        "${mainUrl}/yabanci-dizi-izle"          to "Diziler",
-        "${mainUrl}/film-izle"                   to "Filmler",
-        "${mainUrl}/yeni-eklenen-dizi-bolumler"  to "Yeni Bölümler",
-        "${mainUrl}/kesfet"                      to "Keşfet",
-        "${mainUrl}/platform-bolumler"           to "Platformlar",
-        "${mainUrl}/trendler"                    to "Trendler"
-    )
+    override val mainPage get() = mainPageOf(
+        "$mainUrl/yabanci-dizi-izle" to "Yeni Diziler",
+        "$mainUrl/film-izle" to "Yeni Filmler",
+        "$mainUrl/trendler" to "Trendler",
+        "$mainUrl/kesfet" to "Keşfet",
+        "$mainUrl/platform-bolumler/netflix" to "Netflix",
+        "$mainUrl/platform-bolumler/prime" to "Amazon Prime",
+        "$mainUrl/platform-bolumler/disneyplus" to "Disney+",
+    ).filter { Settings.rowEnabled(it.name) }
 
-    // ===================================================================
-    //  ANA SAYFA
-    // ===================================================================
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val url = if (page > 1) {
-            if (request.data.contains("?")) "${request.data}&page=$page" else "${request.data}?page=$page"
-        } else {
-            request.data
-        }
-
-        val document = EngelAsici.http.get(
-            url, timeout = 10000, interceptor = interceptor, headers = getHeaders(mainUrl)
-        ).document
-
-        val home = mutableListOf<SearchResponse>()
-
-        document.select("a.tc").forEach { element ->
-            element.toCardSearchResult()?.let { res ->
-                if (home.none { it.url == res.url }) home.add(res)
-            }
-        }
-
-        document.select("a.ecl").forEach { element ->
-            element.toEpisodeSearchResult()?.let { res ->
-                if (home.none { it.url == res.url }) home.add(res)
-            }
-        }
-
-        if (home.isEmpty()) {
-            document.select("a[href*='/series/'], a[href*='/movies/'], a[href*='/bolum/']").forEach { element ->
-                element.toCardSearchResult()?.let { res ->
-                    if (home.none { it.url == res.url }) home.add(res)
-                }
-            }
-        }
-
-        return newHomePageResponse(request.name, home, hasNext = home.isNotEmpty())
+        val paged = request.data in pagedSections
+        val url = if (paged && page > 1) "${request.data}?page=$page" else request.data
+        val doc = app.get(url, headers = uaHeaders).document
+        val items = doc.select("a.tc[href]").mapNotNull { it.toCard() }.distinctBy { it.url }
+        return newHomePageResponse(request.name, items, hasNext = paged && items.isNotEmpty())
     }
 
-    private fun Element.toCardSearchResult(): SearchResponse? {
-        val href = fixUrlNull(this.attr("href")) ?: return null
-        if (!href.contains("/series/") && !href.contains("/movies/") && !href.contains("/bolum/")) return null
-
-        val title = this.selectFirst("span.tt")?.text()?.trim()
-            ?: this.selectFirst("span.ft1")?.text()?.trim()
-            ?: this.selectFirst("span.tn")?.text()?.trim()
-            ?: this.select("span").lastOrNull()?.selectFirst("span")?.text()?.trim()
-            ?: this.attr("aria-label").substringBefore(",").trim().takeIf { it.isNotEmpty() }
-            ?: return null
-
-        val imgEl = this.selectFirst("img")
-        val posterUrl = fixUrlNull(
-            imgEl?.attr("src")?.ifEmpty { null } ?: imgEl?.attr("data-src")
-        )
-
-        return when {
-            href.contains("/series/") ->
-                newTvSeriesSearchResponse(title, href, TvType.TvSeries) { this.posterUrl = posterUrl }
-            href.contains("/movies/") ->
-                newMovieSearchResponse(title, href, TvType.Movie) { this.posterUrl = posterUrl }
-            href.contains("/bolum/") ->
-                newTvSeriesSearchResponse(title, href, TvType.TvSeries) { this.posterUrl = posterUrl }
-            else -> null
-        }
-    }
-
-    private fun Element.toEpisodeSearchResult(): SearchResponse? {
-        val href = fixUrlNull(this.attr("href")) ?: return null
-        if (!href.contains("/bolum/")) return null
-
-        val label = this.attr("aria-label")
-        val title = label.substringBefore(",").trim().takeIf { it.isNotEmpty() }
-            ?: this.selectFirst("span.tn")?.text()?.trim()
-            ?: return null
-
-        val imgEl = this.parent()?.selectFirst("img") ?: this.selectFirst("img")
-        val posterUrl = fixUrlNull(
-            imgEl?.attr("src")?.ifEmpty { null } ?: imgEl?.attr("data-src")
-        )
-
-        return newTvSeriesSearchResponse(title, href, TvType.TvSeries) { this.posterUrl = posterUrl }
-    }
-
-    private fun SearchItem.toPostSearchResult(): SearchResponse {
-        val title     = this.title
-        val href      = if (this.slug.startsWith("http")) this.slug else "${mainUrl}/${this.slug}"
-        val posterUrl = this.poster
-
-        return if (this.type.equals("series", ignoreCase = true) || href.contains("/series/")) {
-            newTvSeriesSearchResponse(title, href, TvType.TvSeries) { this.posterUrl = posterUrl }
-        } else {
-            newMovieSearchResponse(title, href, TvType.Movie) { this.posterUrl = posterUrl }
-        }
-    }
-
-    // ===================================================================
-    //  ARAMA
-    // ===================================================================
     override suspend fun search(query: String): List<SearchResponse> {
-        return try {
-            val jsonPayload = jacksonObjectMapper().writeValueAsString(
-                mapOf("action" to "searchContent", "params" to listOf(query))
-            )
-            val responseRaw = EngelAsici.http.post(
-                "${mainUrl}/api/mj",
-                headers = mapOf(
-                    "Content-Type" to "application/json",
-                    "Accept" to "application/json, text/plain, */*",
-                    "Referer" to "${mainUrl}/",
-                    "Origin" to mainUrl
-                ),
-                requestBody = jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType())
-            )
-
-            val mapper = jacksonObjectMapper()
-            val rootNode = mapper.readTree(responseRaw.text)
-            val resultArrayNode = rootNode.get("result")
-
-            if (resultArrayNode == null || !resultArrayNode.isArray) return emptyList()
-
-            val searchItems: List<SearchItem> = mapper.readValue(resultArrayNode.traverse())
-            searchItems.map { it.toPostSearchResult() }
-        } catch (e: Exception) {
-            Log.e("DiziPal", "Arama Hatası: ${e.message}")
-            emptyList()
-        }
+        val q = query.trim()
+        if (q.length < 3) return emptyList()
+        val body = runCatching {
+            app.post(
+                "$mainUrl/api/mj",
+                json = JSONObject().put("action", "searchContent").put("params", JSONArray().put(q)),
+                headers = uaHeaders + mapOf("Origin" to mainUrl),
+                referer = "$mainUrl/",
+            ).text
+        }.getOrNull() ?: throw ErrorLoadingException("$name: arama isteği başarısız. $REPORT_HINT")
+        val rows = runCatching { JSONObject(body).optJSONArray("result") }.getOrNull()
+            ?: throw ErrorLoadingException("$name: arama yanıtı okunamadı. $REPORT_HINT")
+        return rows.objects().mapNotNull { it.toSearchResult() }.distinctBy { it.url }
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
-    // ===================================================================
-    //  LOAD (Dizi / Film detayları)
-    // ===================================================================
     override suspend fun load(url: String): LoadResponse? {
-        Log.d("DiziPal", "--> load() URL: $url")
-        val document = EngelAsici.http.get(url, interceptor = interceptor, headers = getHeaders(mainUrl)).document
-        val html = document.html()
-
-        val isSeries = url.contains("/series/") || url.contains("/bolum/")
-        val schemaType = if (isSeries) "TVSeries" else "Movie"
-        val jsonLd = extractJsonLd(html, schemaType)
-
-        val title = jsonLd?.optString("name")?.takeIf { it.isNotBlank() }
-            ?: document.selectFirst("h1")?.text()?.trim()
-            ?: document.selectFirst("div.flex h2")?.text()?.trim()
-            ?: document.selectFirst("span.tt")?.text()?.trim()
-            ?: return null
-
-        val poster = jsonLd?.optString("image")?.takeIf { it.isNotBlank() }
-            ?: document.selectFirst("div.hero img")?.attr("src")
-            ?: document.selectFirst("div.fr img")?.attr("src")
-            ?: document.selectFirst("div.page-top img[alt]")?.attr("src")
-
-        val plot = jsonLd?.optString("description")?.takeIf { it.isNotBlank() }
-            ?: document.selectFirst("div.summary p")?.text()?.trim()
-            ?: document.selectFirst("p.plot")?.text()?.trim()
-
-        val year = jsonLd?.optString("datePublished")?.take(4)?.toIntOrNull()
-            ?: document.selectXpath("//div[text()='Yıl']//following-sibling::div").text().trim().toIntOrNull()
-            ?: Regex("""\b(19\d\d|20\d\d)\b""").find(html)?.groupValues?.get(1)?.toIntOrNull()
+        val pageUrl = httpsUrl(url)
+        val doc = runCatching { app.get(pageUrl, headers = uaHeaders).document }.getOrNull()
+            ?: throw ErrorLoadingException("$name: içerik sayfası yüklenemedi. $REPORT_HINT")
+        val isSeries = pageUrl.contains("/series/")
+        val ld = jsonLd(doc, if (isSeries) "TVSeries" else "Movie")
+        val title = ld?.optString("name")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: doc.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw ErrorLoadingException("$name: başlık okunamadı. $REPORT_HINT")
 
         if (isSeries) {
-            val episodes = mutableListOf<Episode>()
-
-            val containsSeason = jsonLd?.opt("containsSeason")
-            if (containsSeason is JSONArray) {
-                for (sIdx in 0 until containsSeason.length()) {
-                    val seasonObj = containsSeason.optJSONObject(sIdx) ?: continue
-                    val sNum = seasonObj.optInt("seasonNumber", sIdx + 1)
-                    val epArr = seasonObj.optJSONArray("episode") ?: continue
-                    for (eIdx in 0 until epArr.length()) {
-                        val epObj = epArr.optJSONObject(eIdx) ?: continue
-                        val epUrl = epObj.optString("url")
-                        if (epUrl.isBlank()) continue
-                        episodes.add(
-                            newEpisode(epUrl) {
-                                this.name = epObj.optString("name", "${eIdx + 1}. Bölüm")
-                                this.season = sNum
-                                this.episode = epObj.optInt("episodeNumber", eIdx + 1)
-                                this.description = epObj.optString("description").takeIf { it.isNotBlank() }
-                            }
-                        )
-                    }
-                }
-            } else if (containsSeason is JSONObject) {
-                val sNum = containsSeason.optInt("seasonNumber", 1)
-                val epArr = containsSeason.optJSONArray("episode")
-                if (epArr != null) {
-                    for (eIdx in 0 until epArr.length()) {
-                        val epObj = epArr.optJSONObject(eIdx) ?: continue
-                        val epUrl = epObj.optString("url")
-                        if (epUrl.isBlank()) continue
-                        episodes.add(
-                            newEpisode(epUrl) {
-                                this.name = epObj.optString("name", "${eIdx + 1}. Bölüm")
-                                this.season = sNum
-                                this.episode = epObj.optInt("episodeNumber", eIdx + 1)
-                                this.description = epObj.optString("description").takeIf { it.isNotBlank() }
-                            }
-                        )
-                    }
-                }
-            }
-
+            val episodes = episodesOf(doc, ld)
             if (episodes.isEmpty()) {
-                document.select("a[href*='/bolum/']").forEach { link ->
-                    val epHref = fixUrlNull(link.attr("href")) ?: return@forEach
-                    val text = link.text().trim()
-                    val label = link.attr("aria-label")
-                    val sNum = Regex("""(\d+)\.\s*Sezon""").find(text)?.groupValues?.get(1)?.toIntOrNull()
-                        ?: Regex("""(\d+)x\d+""").find(epHref)?.groupValues?.get(1)?.toIntOrNull()
-                        ?: Regex("""(\d+)\.\s*Sezon""").find(label)?.groupValues?.get(1)?.toIntOrNull()
-                    val eNum = Regex("""(\d+)\.\s*Bölüm""").find(text)?.groupValues?.get(1)?.toIntOrNull()
-                        ?: Regex("""\d+x(\d+)""").find(epHref)?.groupValues?.get(1)?.toIntOrNull()
-                        ?: Regex("""(\d+)\.\s*Bölüm""").find(label)?.groupValues?.get(1)?.toIntOrNull()
-                    val epName = link.selectFirst("h2, span.tn, span.tt")?.text()?.trim()
-                        ?: label.substringBefore(",").trim().takeIf { it.isNotEmpty() }
-                        ?: text.ifEmpty { "Bölüm" }
+                throw ErrorLoadingException("$name: bölüm listesi bulunamadı. $REPORT_HINT")
+            }
+            return newTvSeriesLoadResponse(title, pageUrl, TvType.TvSeries, episodes) {
+                this.posterUrl = posterOf(doc, ld)
+                this.plot = ld?.optString("description")?.trim()?.takeIf { it.isNotEmpty() }
+                this.year = yearOf(ld)
+                this.score = Score.from10(ld?.optJSONObject("aggregateRating")?.optString("ratingValue"))
+                this.duration = minutes(ld?.optString("timeRequired"))
+                this.tags = tagsOf(doc).takeIf { it.isNotEmpty() }
+                this.recommendations = recommendationsOf(doc, isSeries)
+                actorsOf(ld)?.let { addActors(it) }
+            }
+        }
 
-                    if (episodes.none { it.data == epHref }) {
-                        episodes.add(
-                            newEpisode(epHref) {
-                                this.name = epName
-                                this.season = sNum
-                                this.episode = eNum
-                            }
-                        )
-                    }
-                }
-            }
-
-            return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
-                this.posterUrl = poster
-                this.year      = year
-                this.plot      = plot
-            }
-        } else {
-            return newMovieLoadResponse(title, url, TvType.Movie, url) {
-                this.posterUrl = poster
-                this.year      = year
-                this.plot      = plot
-            }
+        return newMovieLoadResponse(title, pageUrl, TvType.Movie, pageUrl) {
+            this.posterUrl = posterOf(doc, ld)
+            this.plot = ld?.optString("description")?.trim()?.takeIf { it.isNotEmpty() }
+            this.year = yearOf(ld)
+            this.score = Score.from10(ld?.optJSONObject("aggregateRating")?.optString("ratingValue"))
+            this.duration = minutes(ld?.optString("timeRequired"))
+            this.tags = tagsOf(doc).takeIf { it.isNotEmpty() }
+            this.recommendations = recommendationsOf(doc, isSeries)
+            actorsOf(ld)?.let { addActors(it) }
         }
     }
 
-    private fun extractJsonLd(html: String, targetType: String): JSONObject? {
-        val typeRegex = Regex(""""@type"\s*:\s*"$targetType"""")
-        val match = typeRegex.find(html) ?: return null
-        val pos = match.range.first
-
-        var start = pos
-        while (start > 0 && html[start] != '{') start--
-        if (start < 0) return null
-
-        var braceCount = 0
-        var end = start
-        for (i in start until html.length) {
-            when (html[i]) {
-                '{' -> braceCount++
-                '}' -> {
-                    braceCount--
-                    if (braceCount == 0) { end = i + 1; break }
-                }
-            }
-        }
-
-        return try {
-            JSONObject(html.substring(start, end))
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    // ===================================================================
-    //  LOAD LINKS — 3 AŞAMALI
-    //  1) Bölüm sayfasında NP_CONFIG ara
-    //  2) Bölüm sayfasında iframe ara → oynatıcı → NP_CONFIG
-    //  3) WebView ile iframe'i yakala → oynatıcı → NP_CONFIG
-    // ===================================================================
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        Log.d("DiziPal", "--> loadLinks ÇAĞRILDI. URL: $data")
+        val links: (ExtractorLink) -> Unit = { if (Settings.qualityAllowed(it.quality)) callback(it) }
+        val subtitles: (SubtitleFile) -> Unit = { if (Settings.subtitleAllowed(it.lang)) subtitleCallback(it) }
 
-        // 1. Bölüm sayfasını al
-        val response = EngelAsici.http.get(data, interceptor = interceptor, headers = getHeaders(mainUrl))
-        val html = response.text
+        val pageUrl = httpsUrl(data)
+        val pageHtml = runCatching { app.get(pageUrl, headers = uaHeaders, referer = "$mainUrl/").text }
+            .getOrNull()
+            ?: throw ErrorLoadingException("$name: bölüm sayfası yüklenemedi. $REPORT_HINT")
 
-        Log.d("DiziPal", "Bölüm HTML uzunluğu: ${html.length}")
-        Log.d("DiziPal", "Bölüm HTML'de NP_CONFIG var mı: ${html.contains("NP_CONFIG")}")
-        Log.d("DiziPal", "Bölüm HTML'de iframe var mı: ${html.contains("<iframe")}")
+        val playerUrl = decryptEmbed(pageHtml)
+            ?: throw ErrorLoadingException("$name: oynatıcı adresi çözülemedi. $REPORT_HINT")
+        val playerHtml = runCatching { app.get(playerUrl, headers = uaHeaders, referer = pageUrl).text }
+            .getOrNull()
+            ?: throw ErrorLoadingException("$name: oynatıcı sayfası yüklenemedi. $REPORT_HINT")
 
-        // 2. Doğrudan NP_CONFIG var mı?
-        var config = extractNpConfig(html)
-        var playerHtml: String? = null
+        val found = npLinks(playerHtml, playerUrl, links, subtitles) ||
+            dplayerLinks(playerHtml, playerUrl, links)
 
-        if (config == null) {
-            // 3. Bölüm sayfasında iframe ara
-            val doc = Jsoup.parse(html)
-            var iframeSrc = doc.selectFirst("iframe")?.attr("src")
-                ?: doc.selectFirst("iframe[data-src]")?.attr("data-src")
+        if (!found) throw ErrorLoadingException("$name: oynatılabilir kaynak bulunamadı. $REPORT_HINT")
+        return true
+    }
 
-            // 4. iframe yoksa WebView ile yakala
-            if (iframeSrc.isNullOrBlank()) {
-                Log.e("DiziPal", "--> Bölüm sayfasında iframe yok! WebView ile deneniyor...")
-                iframeSrc = try {
-                    WebViewIframeYakalayici.yakala(data)
-                } catch (e: Exception) {
-                    Log.e("DiziPal", "WebView hatası: ${e.message}")
-                    null
+    // ---------------------------------------------------------------- listing
+
+    private fun Element.toCard(): SearchResponse? {
+        val href = fixUrlNull(attr("href")) ?: return null
+        val isSeries = href.contains("/series/")
+        if (!isSeries && !href.contains("/movies/")) return null
+
+        val title = selectFirst("span.tt")?.text()?.trim()?.ifBlank { null }
+            ?: selectFirst("span.ft1")?.text()?.trim()?.ifBlank { null }
+            ?: attr("aria-label").substringBefore(',').trim().ifBlank { null }
+            ?: return null
+        val poster = selectFirst("img[src^=http]")?.attr("src")
+        val year = YEAR.find(text())?.value?.toIntOrNull()
+
+        return if (isSeries) {
+            newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        } else {
+            newMovieSearchResponse(title, href, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        }
+    }
+
+    private fun JSONObject.toSearchResult(): SearchResponse? {
+        val slug = optString("used_slug").trim().trimStart('/')
+        if (slug.isEmpty()) return null
+        val title = optString("object_name").trim().takeIf { it.isNotEmpty() } ?: return null
+
+        val url = "$mainUrl/$slug"
+        val poster = directImage(optString("object_poster_url"))
+        val year = optString("object_release_year").toIntOrNull()?.takeIf { it in 1900..2100 }
+        val score = Score.from10(optString("object_related_imdb_point").takeIf { it != "0" })
+
+        return if (optString("used_type").equals("Series", ignoreCase = true)) {
+            newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+                this.score = score
+            }
+        } else {
+            newMovieSearchResponse(title, url, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
+                this.score = score
+            }
+        }
+    }
+
+    /** Arama servisi görselleri ampproject önbelleğinden verir; gerçek adres `/i/s/` sonrasındadır. */
+    private fun directImage(url: String): String? {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("http")) return null
+        return if (IMAGE_PROXY in trimmed) "https://" + trimmed.substringAfter(IMAGE_PROXY) else trimmed
+    }
+
+    // ------------------------------------------------------------------ künye
+
+    private fun episodesOf(doc: Document, ld: JSONObject?): List<Episode> {
+        val episodes = LinkedHashMap<String, Episode>()
+
+        ld?.opt("containsSeason").seasons().forEach { season ->
+            val seasonNumber = season.optString("seasonNumber").toIntOrNull() ?: 1
+            season.optJSONArray("episode").objects().forEach { entry ->
+                val episodeUrl = httpsUrl(entry.optString("url"))
+                if (episodeUrl.isEmpty()) return@forEach
+                val number = entry.optString("episodeNumber").toIntOrNull()
+                episodes[episodeUrl] = newEpisode(episodeUrl) {
+                    this.name = entry.optString("name").trim()
+                        .ifEmpty { "$seasonNumber. Sezon $number. Bölüm" }
+                    this.season = seasonNumber
+                    this.episode = number
+                    this.description = entry.optString("description").trim().takeIf { it.isNotEmpty() }
                 }
-            }
-
-            if (iframeSrc.isNullOrBlank()) {
-                Log.e("DiziPal", "--> WebView de iframe bulamadı! Legacy deneniyor...")
-                return loadLinksLegacy(html, data, subtitleCallback, callback)
-            }
-
-            var playerUrl = iframeSrc
-            if (playerUrl.startsWith("//")) playerUrl = "https:$playerUrl"
-            else if (playerUrl.startsWith("://")) playerUrl = "https$playerUrl"
-            else if (!playerUrl.startsWith("http")) playerUrl = "https://$playerUrl"
-
-            Log.d("DiziPal", "--> Iframe/Oynatıcı URL: $playerUrl")
-
-            // 5. Oynatıcı sayfasını al
-            val playerResponse = EngelAsici.http.get(
-                playerUrl,
-                interceptor = interceptor,
-                headers = mapOf(
-                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    "Referer" to data,
-                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-                )
-            )
-            playerHtml = playerResponse.text
-            Log.d("DiziPal", "Oynatıcı HTML uzunluğu: ${playerHtml.length}")
-            Log.d("DiziPal", "Oynatıcı HTML'de NP_CONFIG var mı: ${playerHtml.contains("NP_CONFIG")}")
-
-            config = extractNpConfig(playerHtml)
-
-            if (config == null) {
-                Log.e("DiziPal", "--> Oynatıcı sayfasında da NP_CONFIG yok! HTML başı: ${playerHtml.take(300)}")
-                return false
             }
         }
 
-        // 6. Altyazılar
-        config.optJSONArray("subtitles")?.let { subs ->
-            for (i in 0 until subs.length()) {
-                val sub = subs.optJSONObject(i) ?: continue
-                val subUrl = sub.optString("url")
-                val label = sub.optString("label", sub.optString("lang", "Altyazı"))
-                if (subUrl.isNotBlank()) {
-                    Log.d("DiziPal", "--> Altyazı: $label → $subUrl")
-                    subtitleCallback(SubtitleFile(label, subUrl))
+        // ld+json kırpılırsa sayfadaki /bolum/<slug>-<S>x<E> bağlantıları aynı listeyi verir.
+        if (episodes.isEmpty()) {
+            doc.select("a[href*='/bolum/']").forEach { anchor ->
+                val episodeUrl = httpsUrl(anchor.attr("href").substringBefore('?'))
+                if (episodeUrl.isEmpty() || episodes.containsKey(episodeUrl)) return@forEach
+                val match = EPISODE_IN_SLUG.find(episodeUrl) ?: return@forEach
+                val season = match.groupValues[1].toIntOrNull() ?: return@forEach
+                val number = match.groupValues[2].toIntOrNull()
+                episodes[episodeUrl] = newEpisode(episodeUrl) {
+                    this.name = "$season. Sezon $number. Bölüm"
+                    this.season = season
+                    this.episode = number
                 }
             }
         }
+        return episodes.values.toList()
+    }
 
-        // 7. Video kaynakları
-        val sources = config.optJSONArray("sources")
-        if (sources == null || sources.length() == 0) {
-            Log.e("DiziPal", "--> sources boş!")
-            return false
+    private fun jsonLd(doc: Document, type: String): JSONObject? =
+        doc.select("script[type=application/ld+json]").firstNotNullOfOrNull { script ->
+            runCatching { JSONObject(script.data()) }.getOrNull()
+                ?.takeIf { it.optString("@type") == type }
+        }
+
+    /** Dizi sayfası künye görseli olarak backdrop taşır; afiş `…/tv/poster/…` yolundan gelir. */
+    private fun posterOf(doc: Document, ld: JSONObject?): String? =
+        doc.selectFirst("img[src*=/poster/]")?.attr("src")?.takeIf { it.startsWith("http") }
+            ?: ld?.optString("image")?.takeIf { it.startsWith("http") }
+
+    private fun yearOf(ld: JSONObject?): Int? =
+        ld?.optString("datePublished")?.take(4)?.toIntOrNull()?.takeIf { it in 1900..2100 }
+
+    private fun tagsOf(doc: Document): List<String> =
+        doc.select("a[href^='/kategori/'], a[href^='/film-kategori/']")
+            .map { it.text().trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    /** Detay sayfasındaki "Benzer diziler"/"Benzer filmler" şeridi (`ds-ben` / `df-ben`). */
+    private fun recommendationsOf(doc: Document, isSeries: Boolean): List<SearchResponse> {
+        val section = if (isSeries) "ds-ben" else "df-ben"
+        return doc.select("section[aria-labelledby='$section'] a.tc[href]")
+            .mapNotNull { it.toCard() }
+            .distinctBy { it.url }
+    }
+
+    private fun actorsOf(ld: JSONObject?): List<String>? =
+        ld?.optJSONArray("actor").objects()
+            .mapNotNull { it.optString("name").trim().takeIf(String::isNotEmpty) }
+            .takeIf { it.isNotEmpty() }
+
+    /** ISO-8601 süre (`PT1H46M`) → dakika. */
+    private fun minutes(iso: String?): Int? {
+        val match = ISO_DURATION.find(iso.orEmpty()) ?: return null
+        val total = (match.groupValues[1].toIntOrNull() ?: 0) * 60 + (match.groupValues[2].toIntOrNull() ?: 0)
+        return total.takeIf { it > 0 }
+    }
+
+    // --------------------------------------------------------------- oynatıcı
+
+    /**
+     * Sayfadaki `enc` bloğunu ve aynı sayfada üretilen parolayı (`k`) çözerek oynatıcı adresini verir.
+     * Parola istek başına değiştiği için sayfadan okunur; sabit kopya tutulmaz.
+     */
+    private fun decryptEmbed(html: String): String? {
+        val fields = ENC_FIELD.findAll(html).groupBy({ it.groupValues[1] }) { it.groupValues[2] }
+        val cipherText = fields["ciphertext"]?.firstOrNull() ?: return null
+        val iv = fields["iv"]?.firstOrNull() ?: return null
+        val salt = fields["salt"]?.firstOrNull() ?: return null
+        val passphrase = fields["k"]?.maxByOrNull { it.length } ?: return null
+        val clear = pbkdf2AesCbcDecrypt(Base64.decode(cipherText, Base64.DEFAULT), passphrase, salt, iv)
+            ?: return null
+        return httpsUrl(clear.trim('\t', '\r', '\n', ' ', '\u000f'))
+    }
+
+    private suspend fun npLinks(
+        playerHtml: String,
+        playerUrl: String,
+        emit: (ExtractorLink) -> Unit,
+        emitSubtitle: (SubtitleFile) -> Unit,
+    ): Boolean {
+        val anchor = playerHtml.indexOf("window.NP_CONFIG")
+        val open = if (anchor < 0) -1 else playerHtml.indexOf('{', anchor)
+        if (open < 0) return false
+        val config = objectAt(playerHtml, open)?.let { runCatching { JSONObject(it) }.getOrNull() }
+            ?: return false
+
+        config.optJSONArray("subtitles").objects().forEach { track ->
+            // Yeni oynatıcı altyazıyı `tok` ile verir (`nsub.php?v=`); eski yük `url` taşır.
+            val url = track.optString("url").takeIf { it.startsWith("http") }?.let { pichiveSign(playerHtml, it) }
+                ?: track.optString("tok").takeIf { it.isNotEmpty() }
+                    ?.let { pichiveSign(playerHtml, "${ORIGIN.find(playerUrl)?.value.orEmpty()}/nsub.php?v=$it") }
+                ?: return@forEach
+            val label = track.optString("label").trim()
+                .ifEmpty { track.optString("lang").trim() }
+                .ifEmpty { "Altyazı" }
+            emitSubtitle(SubtitleFile(label, url).apply {
+                this.headers = mapOf("Referer" to playerUrl, "user-agent" to UA)
+            })
         }
 
         var found = false
-        for (i in 0 until sources.length()) {
-            val src = sources.optJSONObject(i) ?: continue
-            val master = src.optString("master")
-            val title = src.optString("title", "Orijinal")
-            if (master.isBlank()) continue
-
-            Log.d("DiziPal", "--> Kaynak: $title → $master")
-
-            callback(
-                newExtractorLink(
-                    source = this.name,
-                    name = title,
-                    url = master,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = "https://four.dplayer82.site/"
-                    this.quality = 1080
-                    this.headers = mapOf(
-                        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                        "Referer" to "https://four.dplayer82.site/",
-                        "Origin" to "https://four.dplayer82.site"
-                    )
-                }
-            )
+        config.optJSONArray("sources").objects().forEach { source ->
+            val master = source.optString("master").takeIf { it.startsWith("http") }?.let { pichiveSign(playerHtml, it) } ?: return@forEach
+            val label = source.optString("title").trim().ifEmpty { "Kaynak" }
+            emitPlaylist(master, playerUrl, label, emit)
             found = true
         }
-
         return found
     }
 
-    /** window.NP_CONFIG = { ... }; içindeki JSON objesini süslü parantez eşleşmesiyle çıkarır */
-    private fun extractNpConfig(html: String): JSONObject? {
-        val markers = listOf("window.NP_CONFIG", "window[\"NP_CONFIG\"]", "NP_CONFIG")
-        var start = -1
-        for (m in markers) {
-            val idx = html.indexOf(m)
-            if (idx != -1) { start = idx; break }
+    private suspend fun dplayerLinks(
+        playerHtml: String,
+        playerUrl: String,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val playlist = OPEN_PLAYER.find(playerHtml)?.groupValues?.get(1) ?: return false
+        val origin = ORIGIN.find(playerUrl)?.value ?: return false
+        val body = runCatching {
+            app.get(
+                "$origin/source2.php",
+                params = mapOf("v" to playlist),
+                headers = uaHeaders + mapOf("X-Requested-With" to "XMLHttpRequest"),
+                referer = playerUrl,
+            ).text
+        }.getOrNull() ?: return false
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return false
+
+        var found = false
+        root.optJSONArray("playlist").objects().forEach { item ->
+            val label = item.optString("title").trim().ifEmpty { "Kaynak" }
+            item.optJSONArray("sources").objects().forEach eachSource@{ source ->
+                val file = source.optString("file").takeIf { it.startsWith("http") } ?: return@eachSource
+                val master = if ("m.php" in file) file.replace("m.php", "master.m3u8") else file
+                emitPlaylist(master, playerUrl, label, emit)
+                found = true
+            }
         }
-        if (start == -1) return null
+        return found
+    }
 
-        val braceStart = html.indexOf('{', start)
-        if (braceStart == -1) return null
+    /** HLS master'ı varyantlarına ayırır; tek varyant kaldıysa master olduğu gibi verilir. */
+    private suspend fun emitPlaylist(
+        masterUrl: String,
+        referer: String,
+        label: String,
+        emit: (ExtractorLink) -> Unit,
+    ) {
+        val playlist = runCatching { app.get(masterUrl, headers = uaHeaders, referer = referer).text }
+            .getOrNull()
+        val variants = parseVariants(playlist.orEmpty())
+        if (variants.size <= 1) {
+            emit(hlsLink(masterUrl, label, Qualities.Unknown.value, referer))
+            return
+        }
+        variants.forEach { (height, url) ->
+            val quality = height.takeIf { it > 0 } ?: Qualities.Unknown.value
+            val variantLabel = if (quality > 0) "$label ${quality}p" else label
+            emit(hlsLink(url, variantLabel, quality, referer))
+        }
+    }
 
+    /** Master'daki `#EXT-X-STREAM-INF` bloklarını (yükseklik, adres) çiftlerine çevirir. */
+    private fun parseVariants(playlist: String): List<Pair<Int, String>> {
+        if (!playlist.startsWith("#EXTM3U") ||
+            playlist.contains("TYPE=AUDIO", ignoreCase = true) ||
+            playlist.contains("AUDIO=", ignoreCase = true)
+        ) return emptyList()
+        val variants = mutableListOf<Pair<Int, String>>()
+        var height: Int? = null
+        for (raw in playlist.lineSequence()) {
+            val line = raw.trim()
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                height = RESOLUTION.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                continue
+            }
+            val pending = height ?: continue
+            if (line.isEmpty() || line.startsWith("#")) continue
+            variants.add(pending to line)
+            height = null
+        }
+        return variants.distinctBy { it.second }
+    }
+
+    private suspend fun hlsLink(url: String, label: String, quality: Int, referer: String): ExtractorLink =
+        newExtractorLink(name, label, url, ExtractorLinkType.M3U8) {
+            this.referer = referer
+            this.quality = quality
+            this.headers = uaHeaders
+        }
+
+    // ------------------------------------------------------------------ ortak
+
+    /** `window.NP_CONFIG = {…}` gövdesini süslü parantez sayarak çıkarır (string içindekiler atlanır). */
+    private fun objectAt(html: String, from: Int): String? {
+        if (from < 0 || from >= html.length || html[from] != '{') return null
         var depth = 0
-        var end = -1
-        for (i in braceStart until html.length) {
-            when (html[i]) {
+        var inString = false
+        var escaped = false
+        for (index in from until html.length) {
+            val char = html[index]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    char == '\\' -> escaped = true
+                    char == '"' -> inString = false
+                }
+                continue
+            }
+            when (char) {
+                '"' -> inString = true
                 '{' -> depth++
                 '}' -> {
                     depth--
-                    if (depth == 0) { end = i + 1; break }
+                    if (depth == 0) return html.substring(from, index + 1)
                 }
             }
         }
-        if (end == -1) return null
+        return null
+    }
 
-        return try {
-            JSONObject(html.substring(braceStart, end))
-        } catch (e: Exception) {
-            Log.e("DiziPal", "NP_CONFIG parse hatası: ${e.message}")
-            null
+    private fun httpsUrl(raw: String?): String {
+        val url = raw?.trim().orEmpty()
+        return when {
+            url.startsWith("//") -> "https:$url"
+            url.startsWith("http://") -> "https://" + url.removePrefix("http://")
+            else -> url
         }
     }
 
-    // ===================================================================
-    //  ESKİ YÖNTEM (Fallback)
-    // ===================================================================
-    private suspend fun loadLinksLegacy(
-        html: String,
-        data: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val ctMatch   = Regex("""\\*"ciphertext\\*"\s*:\s*\\*"([^\\"]+)\\*"""").find(html)?.groupValues?.get(1)
-        val ivMatch   = Regex("""\\*"iv\\*"\s*:\s*\\*"([^\\"]+)\\*"""").find(html)?.groupValues?.get(1)
-        val saltMatch = Regex("""\\*"salt\\*"\s*:\s*\\*"([^\\"]+)\\*"""").find(html)?.groupValues?.get(1)
-        val keyMatch  = Regex("""\\*"k\\*"\s*:\s*\\*"([A-Za-z0-9]{40,})\\*"""").find(html)?.groupValues?.get(1)
-
-        val defaultPassphrase = "3hPn4uCjTVtfYWcjIcoJQ4cL1WWk1qxXI39egLYOmNv6IblA7eKJz68uU3eLzux1biZLCms0quEjTYniGv5z1JcKbNIsDQFSeIZOBZJz4is6pD7UyWDggWWzTLBQbHcQFpBQdClnuQaMNUHtLHTpzCvZy33p6I7wFBvL4fnXBYH84aUIyWGTRvM2G5cfoNf4705tO2kv"
-        val passphrase = keyMatch ?: defaultPassphrase
-
-        var iframeUrl = if (ctMatch != null && ivMatch != null && saltMatch != null) {
-            decryptDizipalParams(ctMatch, ivMatch, saltMatch, passphrase)
-        } else {
-            val doc = Jsoup.parse(html)
-            val encryptedText = doc.selectFirst("div[data-rm-k=true]")?.text() ?: ""
-            if (encryptedText.isNotEmpty()) decryptDizipalData(encryptedText)
-            else doc.selectFirst("iframe")?.attr("src") ?: ""
-        }
-
-        if (iframeUrl.isNotEmpty()) {
-            if (iframeUrl.startsWith("//")) iframeUrl = "https:$iframeUrl"
-            else if (iframeUrl.startsWith("://")) iframeUrl = "https$iframeUrl"
-            else if (!iframeUrl.startsWith("http")) iframeUrl = "https://$iframeUrl"
-
-            Log.d("DiziPal", "--> Legacy iframe URL: $iframeUrl")
-            DiziPalOrijinalPlayer().getUrl(
-                url = iframeUrl,
-                referer = data,
-                subtitleCallback = subtitleCallback,
-                callback = callback
-            )
-            return true
-        }
-
-        Log.e("DiziPal", "--> Legacy yöntem de başarısız!")
-        return false
+    private fun Any?.seasons(): List<JSONObject> = when (this) {
+        is JSONArray -> objects()
+        is JSONObject -> listOf(this)
+        else -> emptyList()
     }
 
-    private fun String.decodeHex(): ByteArray {
-        check(length % 2 == 0) { "Hex string çift uzunlukta olmalıdır" }
-        return chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-    }
+    private fun JSONArray?.objects(): List<JSONObject> =
+        if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
 
-    private fun decryptDizipalParams(ctHexOrB64: String, ivHex: String, saltHex: String, passphrase: String): String {
-        return try {
-            val salt = saltHex.decodeHex()
-            val iv = ivHex.decodeHex()
-            val ciphertext = android.util.Base64.decode(ctHexOrB64, android.util.Base64.DEFAULT)
-
-            val factory = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512")
-            val spec = javax.crypto.spec.PBEKeySpec(passphrase.toCharArray(), salt, 999, 256)
-            val secretKey = factory.generateSecret(spec)
-            val secret = javax.crypto.spec.SecretKeySpec(secretKey.encoded, "AES")
-
-            val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
-            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secret, javax.crypto.spec.IvParameterSpec(iv))
-
-            var finalUrl = String(cipher.doFinal(ciphertext), Charsets.UTF_8).replace("\\/", "/")
-            if (finalUrl.startsWith("//")) finalUrl = "https:$finalUrl"
-            else if (finalUrl.startsWith("://")) finalUrl = "https$finalUrl"
-            else if (!finalUrl.startsWith("http")) finalUrl = "https://$finalUrl"
-            finalUrl
-        } catch (e: Exception) {
-            Log.e("DiziPal", "--> Decryption Hatası: ${e.message}")
-            ""
-        }
-    }
-
-    private fun decryptDizipalData(rawJsonText: String): String {
-        return try {
-            val passphrase = "3hPn4uCjTVtfYWcjIcoJQ4cL1WWk1qxXI39egLYOmNv6IblA7eKJz68uU3eLzux1biZLCms0quEjTYniGv5z1JcKbNIsDQFSeIZOBZJz4is6pD7UyWDggWWzTLBQbHcQFpBQdClnuQaMNUHtLHTpzCvZy33p6I7wFBvL4fnXBYH84aUIyWGTRvM2G5cfoNf4705tO2kv"
-
-            val ctMatch = """"ciphertext"\s*:\s*"([^"]+)"""".toRegex().find(rawJsonText)?.groupValues?.get(1) ?: return ""
-            val ivMatch = """"iv"\s*:\s*"([^"]+)"""".toRegex().find(rawJsonText)?.groupValues?.get(1) ?: return ""
-            val saltMatch = """"salt"\s*:\s*"([^"]+)"""".toRegex().find(rawJsonText)?.groupValues?.get(1) ?: return ""
-
-            val salt = saltMatch.decodeHex()
-            val iv = ivMatch.decodeHex()
-            val ciphertext = android.util.Base64.decode(ctMatch, android.util.Base64.DEFAULT)
-
-            val factory = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512")
-            val spec = javax.crypto.spec.PBEKeySpec(passphrase.toCharArray(), salt, 999, 256)
-            val secretKey = factory.generateSecret(spec)
-            val secret = javax.crypto.spec.SecretKeySpec(secretKey.encoded, "AES")
-
-            val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
-            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, secret, javax.crypto.spec.IvParameterSpec(iv))
-
-            var finalUrl = String(cipher.doFinal(ciphertext), Charsets.UTF_8).replace("\\/", "/")
-            if (finalUrl.startsWith("://")) finalUrl = "https$finalUrl"
-            else if (finalUrl.startsWith("//")) finalUrl = "https:$finalUrl"
-            else if (!finalUrl.startsWith("http")) finalUrl = "https://$finalUrl"
-            finalUrl
-        } catch (e: Exception) {
-            Log.e("DiziPal", "--> Legacy decrypt hatası: ${e.message}")
-            ""
-        }
-    }
-
-    private fun getHeaders(baseUrl: String): Map<String, String> {
-        return mapOf(
-            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-            "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8",
-            "Referer" to baseUrl
+    companion object {
+        /** Ana sayfa satırları; ayarlardan kapatılabilir. */
+        val ROWS = listOf(
+            "Yeni Diziler", "Yeni Filmler", "Trendler", "Keşfet",
+            "Netflix", "Amazon Prime", "Disney+",
         )
+        /** Oynatıcı CDN'i (Cloudflare) Chrome tarzı UA'lara TLS'ten bağımsız 403 verir; Firefox UA geçer. */
+        private const val UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
+        private const val REPORT_HINT =
+            "Sorun sürüyorsa bildir: https://github.com/F0Rextasy/bigbullapp-cs/issues"
+        private const val IMAGE_PROXY = "/i/s/"
+
+        private val YEAR = Regex("""\b(19\d{2}|20\d{2})\b""")
+        private val EPISODE_IN_SLUG = Regex("""-(\d+)x(\d+)""")
+        private val ISO_DURATION = Regex("""PT(?:(\d+)H)?(?:(\d+)M)?""")
+        private val RESOLUTION = Regex("""RESOLUTION=\d+x(\d+)""")
+        private val OPEN_PLAYER = Regex("""openPlayer\s*\(\s*['"]([^'"]+)""")
+        private val ORIGIN = Regex("""^https?://[^/]+""")
+
+        /**
+         * Sayfa yükündeki alanlar RSC kaçışıyla (`\"ciphertext\":\"…\"`) gelir; 0-3 ters bölü
+         * kabul edilir. Parola `k` anahtarında durur ve görseller gibi aynı yükte tekrarlanır.
+         */
+        private val ENC_FIELD = Regex("""\\{0,3}"(ciphertext|iv|salt|k)\\{0,3}":\\{0,3}"([^"\\]+)""")
     }
 }
