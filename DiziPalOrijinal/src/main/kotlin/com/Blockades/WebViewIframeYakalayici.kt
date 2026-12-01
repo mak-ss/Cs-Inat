@@ -11,16 +11,11 @@ import kotlin.coroutines.resume
 
 object WebViewIframeYakalayici {
 
-    /**
-     * Verilen URL'i WebView'de açar, JavaScript'in çalışmasını bekler,
-     * oluşan ilk <iframe>'in src'sini (veya script içindeki dplayer URL'ini) döndürür.
-     * Bulamazsa null döner.
-     */
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun yakala(url: String, timeoutMs: Long = 20000L): String? {
+    suspend fun yakala(url: String, timeoutMs: Long = 25000L): String? {
         val ctx = WebViewVekili.getContext()
         if (ctx == null) {
-            Log.e("DiziPal", "WebViewIframeYakalayici: Context yok! (Plugin load edilmemiş?)")
+            Log.e("DiziPal", "WebViewIframeYakalayici: Context yok!")
             return null
         }
 
@@ -49,31 +44,91 @@ object WebViewIframeYakalayici {
                             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
                         webViewClient = object : WebViewClient() {
+                            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                super.onPageStarted(view, url, favicon)
+                                Log.d("DiziPal", "WebView onPageStarted: $url")
+                            }
+
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
-                                // JS'in iframe oluşturmasını bekle
+                                Log.d("DiziPal", "WebView onPageFinished: $url")
+
+                                // 3 sn sonra HTML dökümü al ve teşhis et
                                 handler.postDelayed({
                                     view?.evaluateJavascript(
                                         """
                                         (function(){
-                                            var f = document.querySelector('iframe');
-                                            if (f && f.src) return f.src;
+                                            var out = {};
+                                            out.url = location.href;
+                                            out.title = document.title;
+                                            out.len = document.documentElement.outerHTML.length;
+                                            out.htmlHead = document.documentElement.outerHTML.substring(0, 800);
+
+                                            // iframe ara (tüm document + shadow root'lar)
+                                            var iframes = document.querySelectorAll('iframe');
+                                            out.iframeCount = iframes.length;
+                                            if (iframes.length > 0) {
+                                                out.firstIframe = iframes[0].src || iframes[0].getAttribute('data-src') || '';
+                                            }
+
+                                            // video etiketi var mı?
+                                            var videos = document.querySelectorAll('video');
+                                            out.videoCount = videos.length;
+                                            if (videos.length > 0) {
+                                                out.firstVideoSrc = videos[0].src || (videos[0].querySelector('source') ? videos[0].querySelector('source').src : '');
+                                            }
+
+                                            // NP_CONFIG / benzeri değişkenler
+                                            out.hasNP = typeof window.NP_CONFIG !== 'undefined';
+                                            out.hasPlayer = typeof window.player !== 'undefined';
+                                            out.hasVideoData = typeof window.videoData !== 'undefined';
+
+                                            // script içinde dplayer / nm.php / m3u8 ara
                                             var scripts = document.querySelectorAll('script');
                                             for (var i=0;i<scripts.length;i++){
                                                 var t = scripts[i].textContent || '';
-                                                var m = t.match(/https?:\/\/[^"']*dplayer[^"']*/);
-                                                if (m) return m[0];
+                                                var m1 = t.match(/https?:\/\/[^"']*dplayer[^"']*/);
+                                                if (m1) { out.scriptDplayer = m1[0]; break; }
+                                                var m2 = t.match(/https?:\/\/[^"']*\.m3u8[^"']*/);
+                                                if (m2) { out.scriptM3u8 = m2[0]; break; }
+                                                var m3 = t.match(/https?:\/\/[^"']*\/nm\.php[^"']*/);
+                                                if (m3) { out.scriptNmPhp = m3[0]; break; }
                                             }
-                                            return '';
+                                            return JSON.stringify(out);
                                         })()
                                         """.trimIndent()
                                     ) { value ->
-                                        val src = value?.trim('"')?.takeIf {
-                                            it.isNotEmpty() && it != "null" && it.startsWith("http")
-                                        }
-                                        if (src != null) {
-                                            Log.d("DiziPal", "WebView iframe yakalandı: $src")
-                                            bitir(src)
+                                        val json = value?.trim('"')
+                                            ?.replace("\\u003C", "<")
+                                            ?.replace("\\u003E", ">")
+                                            ?.replace("\\/", "/")
+                                            ?.replace("\\\"", "\"")
+                                            ?.replace("\\n", "\n")
+
+                                        Log.d("DiziPal", "WebView DIAG: $json")
+
+                                        // Sonuç varsa çıkar
+                                        try {
+                                            val obj = org.json.JSONObject(json ?: "{}")
+                                            var found: String? = null
+                                            if (obj.optString("firstIframe").isNotEmpty()) {
+                                                found = obj.optString("firstIframe")
+                                            } else if (obj.optString("firstVideoSrc").isNotEmpty()) {
+                                                found = obj.optString("firstVideoSrc")
+                                            } else if (obj.optString("scriptDplayer").isNotEmpty()) {
+                                                found = obj.optString("scriptDplayer")
+                                            } else if (obj.optString("scriptM3u8").isNotEmpty()) {
+                                                found = obj.optString("scriptM3u8")
+                                            } else if (obj.optString("scriptNmPhp").isNotEmpty()) {
+                                                found = obj.optString("scriptNmPhp")
+                                            }
+                                            if (!found.isNullOrBlank()) {
+                                                Log.d("DiziPal", "WebView iframe/URL yakalandı: $found")
+                                            }
+                                            bitir(found)
+                                        } catch (e: Exception) {
+                                            Log.e("DiziPal", "DIAG parse hatası: ${e.message}")
+                                            bitir(null)
                                         }
                                     }
                                 }, 3000)
