@@ -311,7 +311,7 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     // ---------------------------------------------------------------------
-    // loadLinks (düzeltilmiş: force re-validate + WebView fallback)
+    // loadLinks (force re-validate + WebView fallback)
     // ---------------------------------------------------------------------
     override suspend fun loadLinks(
         data: String,
@@ -323,7 +323,6 @@ class DiziPalOrijinal : MainAPI() {
 
         var sayfa = sayfaGetir(data)
 
-        // Engel sayfasıysa: zorla yeniden doğrula ve bir kez daha dene
         if (sayfa.document.engelSayfasi()) {
             Log.e("DZP", "engel sayfası (1. deneme) » ${sayfa.document.engelDetay()}")
             sonDogrulama = 0L
@@ -333,7 +332,6 @@ class DiziPalOrijinal : MainAPI() {
 
             if (sayfa.document.engelSayfasi()) {
                 Log.e("DZP", "yeniden doğrulama sonrası hâlâ engelli » ${sayfa.document.engelDetay()}")
-                // Son çare: doğrudan WebView ile episode sayfasını aç ve kaynağı yakala
                 val resolved = runCatching {
                     WebViewResolver(
                         interceptUrl = Regex("""(ajax-player-config|\.m3u8|dplayer|nm\.php|embed-[a-z0-9]+\.html)"""),
@@ -407,7 +405,6 @@ class DiziPalOrijinal : MainAPI() {
             }
         }
 
-        // Eğer Cloudflare POST isteğini engellediyse WebView ile doğrudan m3u8 veya embed yakala
         if (video.isNullOrBlank()) {
             Log.e("DZP", "POST ile alınamadı, WebView yakalayıcı deneniyor...")
             val resolved = WebViewResolver(
@@ -487,7 +484,7 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     // ---------------------------------------------------------------------
-    // JW / XFileSharing embed
+    // JW / XFileSharing embed (JW Player 8.36.3 davranışıyla uyumlu)
     // ---------------------------------------------------------------------
     private suspend fun extractJwEmbed(
         embedUrl: String,
@@ -504,10 +501,25 @@ class DiziPalOrijinal : MainAPI() {
         val unpacked = getAndUnpack(html)
         val targetText = if (unpacked.contains("master.m3u8") || unpacked.contains("sources:")) unpacked else html
 
-        val m3u8Url = Regex("""["'](https?://[^"']+\.m3u8[^"']*)["']""")
+        // aestoken (JW Player xhrSetup/fetchSetup: ?token=<aestoken>)
+        val aesToken = Regex("""aes[Tt]oken\s*:\s*["']([^"']+)["']""")
+            .find(targetText)?.groupValues?.get(1)
+
+        // withCredentials ise cookie gönder
+        val withCreds = Regex("""withCredentials\s*:\s*true""").containsMatchIn(targetText)
+        val jwCookies = if (withCreds) tarayiciCerezleri(embedUrl) else emptyMap()
+
+        var m3u8Url = Regex("""["'](https?://[^"']+\.m3u8[^"']*)["']""")
             .find(targetText)?.groupValues?.get(1) ?: return false
 
-        Regex("""file\s*:\s*["'](https?://[^"']+\.(?:vtt|srt)[^"']*)["']\s*,\s*label\s*:\s*["']([^"']+)["']""")
+        // JW Player'ın yaptığı gibi token ekle
+        if (!aesToken.isNullOrBlank() && !m3u8Url.contains("token=")) {
+            val sep = if (m3u8Url.contains("?")) "&" else "?"
+            m3u8Url = "$m3u8Url${sep}token=$aesToken"
+        }
+
+        // Altyazılar: file/src + label (sırasız olabilir)
+        Regex("""(?:file|src)\s*:\s*["'](https?://[^"']+\.(?:vtt|srt)[^"']*)["'][^}]*?label\s*:\s*["']([^"']+)["']""")
             .findAll(targetText).forEach { match ->
                 subtitleCallback.invoke(SubtitleFile(match.groupValues[2], match.groupValues[1]))
             }
@@ -516,6 +528,16 @@ class DiziPalOrijinal : MainAPI() {
             val uri = URI(embedUrl)
             "${uri.scheme}://${uri.host}"
         }.getOrDefault(refererUrl.trimEnd('/'))
+
+        // withCredentials ise m3u8 isteği için cookie de ekle
+        val headers = mutableMapOf(
+            "Referer" to "$origin/",
+            "Origin" to origin,
+            "User-Agent" to USER_AGENT
+        )
+        if (jwCookies.isNotEmpty()) {
+            headers["Cookie"] = jwCookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        }
 
         callback.invoke(
             newExtractorLink(
@@ -526,11 +548,7 @@ class DiziPalOrijinal : MainAPI() {
             ) {
                 this.referer = "$origin/"
                 this.quality = Qualities.Unknown.value
-                this.headers = mapOf(
-                    "Referer" to "$origin/",
-                    "Origin" to origin,
-                    "User-Agent" to USER_AGENT
-                )
+                this.headers = headers
             }
         )
         return true
