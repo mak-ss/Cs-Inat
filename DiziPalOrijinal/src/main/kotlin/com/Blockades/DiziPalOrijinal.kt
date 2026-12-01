@@ -1,6 +1,8 @@
 package com.Blockades
 
 import com.Blockades.common.pichiveSign
+import com.Blockades.common.pbkdf2AesCbcDecrypt
+import com.Blockades.common.Settings
 import android.util.Base64
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.ErrorLoadingException
@@ -26,14 +28,13 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import com.Blockades.common.pbkdf2AesCbcDecrypt
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /**
- * DiziPal — dizipal1595.com (Next.js arayüzü, Türkçe dizi + film, platform bölümleri).
+ * DiziPal — dizipal1600.com (Next.js arayüzü, Türkçe dizi + film, platform bölümleri).
  *
  * Arama `POST /api/mj` JSON servisine gider (`action=searchContent`). Liste ve detay sayfaları
  * sunucu tarafında render edilir; künye `application/ld+json` (TVSeries/Movie) bloğundadır.
@@ -45,16 +46,15 @@ import org.jsoup.nodes.Element
  *  - `openPlayer(blob)` (multiplayer.php): `/source2.php?v=blob` JSON'u m3u8 dosya yolları verir.
  * Her iki CDN de isteklerde oynatıcı sayfasını `Referer` olarak şart koşar.
  */
-class DiziPal : MainAPI() {
+class DiziPalOrijinal : MainAPI() {
     override var mainUrl = "https://dizipal1600.com"
-    override var name = "DiziPal"
+    override var name = "DiziPal Orijinal"
     override var lang = "tr"
     override val hasMainPage = true
     override val hasQuickSearch = true
     override val supportedTypes = setOf(TvType.TvSeries, TvType.Movie)
 
-    // Oynatıcı CDN'i (aşağıdaki UA sabitinin yorumu) Chrome UA'ya 403 verdiği için tüm
-    // istekler Firefox UA ile gider; browserHeaders (Chrome/130) burada bilinçli kullanılmaz.
+    // Oynatıcı CDN'i Chrome UA'ya 403 verdiği için tüm istekler Firefox UA ile gider.
     private val uaHeaders get() = mapOf("user-agent" to UA, "Accept-Language" to "tr-TR,tr;q=0.9")
 
     /** Yalnız bu iki bölüm `?page=N` ile sayfalanıyor; diğerleri tek istekte tüm listeyi verir. */
