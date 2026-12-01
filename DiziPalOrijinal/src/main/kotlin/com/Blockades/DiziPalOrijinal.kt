@@ -322,7 +322,7 @@ class DiziPalOrijinal : MainAPI() {
     }
 
     // ===================================================================
-    //  LOAD LINKS — YENİ SİSTEM: window.NP_CONFIG JSON'u
+    //  LOAD LINKS — İKİ AŞAMALI: Bölüm sayfası → iframe → NP_CONFIG
     // ===================================================================
     override suspend fun loadLinks(
         data: String,
@@ -332,20 +332,58 @@ class DiziPalOrijinal : MainAPI() {
     ): Boolean {
         Log.d("DiziPal", "--> loadLinks ÇAĞRILDI. URL: $data")
 
+        // 1. Bölüm sayfasını al
         val response = EngelAsici.http.get(data, interceptor = interceptor, headers = getHeaders(mainUrl))
         val html = response.text
 
-        Log.d("DiziPal", "HTML uzunluğu: ${html.length}")
-        Log.d("DiziPal", "NP_CONFIG var mı: ${html.contains("NP_CONFIG")}")
+        Log.d("DiziPal", "Bölüm HTML uzunluğu: ${html.length}")
+        Log.d("DiziPal", "Bölüm HTML'de NP_CONFIG var mı: ${html.contains("NP_CONFIG")}")
+        Log.d("DiziPal", "Bölüm HTML'de iframe var mı: ${html.contains("<iframe")}")
 
-        // 1. window.NP_CONFIG JSON'unu çıkar
-        val config = extractNpConfig(html)
+        // 2. Doğrudan NP_CONFIG var mı? (bazen bölüm sayfası doğrudan oynatıcı olabilir)
+        var config = extractNpConfig(html)
+
+        // 3. Yoksa bölüm sayfasından iframe URL'ini çıkar
         if (config == null) {
-            Log.e("DiziPal", "--> NP_CONFIG bulunamadı! Eski yöntem deneniyor...")
-            return loadLinksLegacy(html, data, subtitleCallback, callback)
+            val doc = Jsoup.parse(html)
+            val iframeSrc = doc.selectFirst("iframe")?.attr("src")
+                ?: doc.selectFirst("iframe[data-src]")?.attr("data-src")
+
+            if (iframeSrc.isNullOrBlank()) {
+                Log.e("DiziPal", "--> Bölüm sayfasında iframe de yok! Legacy deneniyor...")
+                return loadLinksLegacy(html, data, subtitleCallback, callback)
+            }
+
+            var playerUrl = iframeSrc
+            if (playerUrl.startsWith("//")) playerUrl = "https:$playerUrl"
+            else if (playerUrl.startsWith("://")) playerUrl = "https$playerUrl"
+            else if (!playerUrl.startsWith("http")) playerUrl = "https://$playerUrl"
+
+            Log.d("DiziPal", "--> Iframe URL: $playerUrl")
+
+            // 4. Oynatıcı sayfasını al
+            val playerResponse = EngelAsici.http.get(
+                playerUrl,
+                interceptor = interceptor,
+                headers = mapOf(
+                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Referer" to data,
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                )
+            )
+            val playerHtml = playerResponse.text
+            Log.d("DiziPal", "Oynatıcı HTML uzunluğu: ${playerHtml.length}")
+            Log.d("DiziPal", "Oynatıcı HTML'de NP_CONFIG var mı: ${playerHtml.contains("NP_CONFIG")}")
+
+            config = extractNpConfig(playerHtml)
+
+            if (config == null) {
+                Log.e("DiziPal", "--> Oynatıcı sayfasında da NP_CONFIG yok! HTML başı: ${playerHtml.take(300)}")
+                return false
+            }
         }
 
-        // 2. Altyazılar
+        // 5. Altyazılar
         config.optJSONArray("subtitles")?.let { subs ->
             for (i in 0 until subs.length()) {
                 val sub = subs.optJSONObject(i) ?: continue
@@ -358,7 +396,7 @@ class DiziPalOrijinal : MainAPI() {
             }
         }
 
-        // 3. Video kaynakları
+        // 6. Video kaynakları
         val sources = config.optJSONArray("sources")
         if (sources == null || sources.length() == 0) {
             Log.e("DiziPal", "--> sources boş!")
@@ -398,8 +436,13 @@ class DiziPalOrijinal : MainAPI() {
 
     /** window.NP_CONFIG = { ... }; içindeki JSON objesini süslü parantez eşleşmesiyle çıkarır */
     private fun extractNpConfig(html: String): JSONObject? {
-        val marker = "window.NP_CONFIG"
-        val start = html.indexOf(marker)
+        // Hem window.NP_CONFIG hem window["NP_CONFIG"] formatlarını dene
+        val markers = listOf("window.NP_CONFIG", "window[\"NP_CONFIG\"]", "NP_CONFIG")
+        var start = -1
+        for (m in markers) {
+            val idx = html.indexOf(m)
+            if (idx != -1) { start = idx; break }
+        }
         if (start == -1) return null
 
         val braceStart = html.indexOf('{', start)
