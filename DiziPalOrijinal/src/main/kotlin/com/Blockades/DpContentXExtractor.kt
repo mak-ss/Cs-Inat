@@ -1,7 +1,7 @@
 // Self-contained ContentX-family extractor for SelcukFlix (hotlinger iframes).
 // Bundled in-module so core playback has no hidden cross-plugin dependency.
 
-package com.panates
+package com.Blockades
 
 import android.util.Base64
 import android.util.Log
