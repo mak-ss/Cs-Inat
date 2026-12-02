@@ -12,7 +12,7 @@ import org.jsoup.nodes.Element
 class Dizipal : MainAPI() {
     override var mainUrl = "https://ddizipal.live"
     private val initialMainUrl = mainUrl
-    override var name = "DiziPAL"
+    override var name = "DiziPALOrijinal"
     override val hasMainPage = true
     override var lang = "tr"
     override val hasQuickSearch = false
