@@ -1,4 +1,4 @@
-package com.panates
+package com.Blockades
 
 import android.util.Base64
 import com.lagradost.cloudstream3.*
@@ -34,13 +34,12 @@ class DiziPal : MainAPI() {
      * so a rotation no longer needs an emergency plugin release.
      */
     private val domainCandidates = listOf(
-        "https://dizipal1599.com", "https://dizipal1598.com", "https://dizipal1597.com",
-        "https://dizipal1596.com", "https://dizipal1595.com", "https://dizipal1594.com",
-        "https://dizipal1593.com", "https://dizipal1592.com",
-    )
+        "https://dizipal1607.com", "https://dizipal1606.com", "https://dizipal1605.com",
+        "https://dizipal1604.com", "https://dizipal1603.com", "https://dizipal1602.com",
+        "https://dizipal1601.com", "https://dizipal1600
 
     override var mainUrl = domainCandidates.first()
-    override var name = "DiziPal"
+    override var name = "DiziPalOrijinal"
     override val hasMainPage = true
     override var lang = "tr"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
