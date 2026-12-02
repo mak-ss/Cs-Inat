@@ -18,10 +18,10 @@ import javax.crypto.spec.SecretKeySpec
  * İçerik: Popüler Yerli/Yabancı Diziler, Filmler, Netflix, Exxen, BluTV vb. platformlar
  * Oynatıcı: AES-CBC şifreli ajax-player-config çözücüsü ile doğrudan M3U8 ve altyazılar
  */
-class DiziPalProvider : MainAPI() {
+class DiziPalOrijinal : MainAPI() {
 
     override var mainUrl = "https://dizipal2163.com"
-    override var name = "DiziPal"
+    override var name = "DiziPalOrijinal"
     override val hasMainPage = true
     override var lang = "tr"
     override val hasQuickSearch = true
