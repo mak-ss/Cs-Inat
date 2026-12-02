@@ -1,4 +1,4 @@
-package com.panates
+package com.Blockades
 
 import org.jsoup.nodes.Element
 
