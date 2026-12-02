@@ -18,7 +18,7 @@ import javax.crypto.spec.SecretKeySpec
  * The site renders server components, so every page ships its data as an escaped RSC
  * flight payload (`self.__next_f.push([1,"..."])`). Cards are plain anchors:
  *   series -> a.tc[href=/series/<slug>]      movies -> a.tc[href=/movies/<slug>]
- *   episodes -> a.sr[href=/bolum/<slug>-<s>x<e>]
+ *   episodes -> a.ecl[href=/bolum/<slug>-<s>x<e>]  (empty overlay link, img in parent div.ec)
  * Search lives at /arama-yap?s=<query> (the /arama?q= route is client-side only and 404s).
  *
  * Playback: the player config holds an AES-256-CBC blob (`enc`) plus the password (`k`):
@@ -53,14 +53,15 @@ class DiziPal : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         ensureDomain()
         if (page > 1) return newHomePageResponse(request.name, emptyList())
-        // mainPage URLs were baked with the first candidate at construction; remap to the live domain.
         val doc = app.get(request.data.replace(domainCandidates.first(), mainUrl)).document
         val items = LinkedHashMap<String, SearchResponse>()
 
+        // Series / movie cards: <a class="tc" href="/series/..."> with img + plain spans
         doc.select("a.tc[href]").forEach { card ->
             val item = cardFromAnchor(card) ?: return@forEach
             items.putIfAbsent(item.url, item)
         }
+        // Episode cards: <a class="ecl|sr|mwr" href="/bolum/...">
         doc.select("a.sr[href^=/bolum/], a.ecl[href^=/bolum/], a.mwr[href^=/bolum/]").forEach { card ->
             val item = episodeCardFromAnchor(card) ?: return@forEach
             items.putIfAbsent(item.url, item)
@@ -72,7 +73,6 @@ class DiziPal : MainAPI() {
 
     /**
      * With a single fixed domain there is nothing to probe; mainUrl is already correct.
-     * Kept as a no-op so call sites stay unchanged.
      */
     private suspend fun ensureDomain() {
         if (domainProbed) return
@@ -96,11 +96,25 @@ class DiziPal : MainAPI() {
         if (!isMovie && !href.startsWith("/series/")) return null
         val fullUrl = "$mainUrl$href"
         val aria = a.attr("aria-label")
+
+        // Real card structure (home page):
+        //   <a class="tc" href="/series/...">
+        //     <span class="fr">...<img src="..."></span>
+        //     <span><span>Title</span><span>2026 · Dram</span></span>
+        //   </a>
+        // span.tt is NOT present; title is the first meaningful plain span.
+        val spans = a.select("span").map { it.text().trim() }.filter { it.isNotBlank() }
         val label = a.selectFirst("span.tt")?.text()?.trim()
+            ?: spans.firstOrNull {
+                it.length in 2..120 &&
+                    !it.matches(Regex("^\\d{4} · .*")) &&
+                    it != "YENİ DİZİ"
+            }
         val title = label?.takeIf { it.isNotBlank() }
             ?: aria.substringBefore(",").trim().takeIf { it.isNotBlank() }
             ?: a.text().trim().takeIf { it.isNotBlank() }
             ?: return null
+
         val poster = posterFromCard(a)
         val year = Regex("\\b(19|20)\\d{2}\\b").find(aria)?.value?.toIntOrNull()
             ?: Regex("\\b(19|20)\\d{2}\\b").find(a.text())?.value?.toIntOrNull()
@@ -118,21 +132,40 @@ class DiziPal : MainAPI() {
         }
     }
 
-    /** "Yeni Bölümler" cards point at an episode; they open the series page instead. */
+    /**
+     * Episode cards. Two shapes are present in the HTML:
+     *   <div class="ec">
+     *     <a class="ecl" href="/bolum/<slug>-<s>x<e>"></a>   <-- empty overlay link
+     *     <img src="..."><span class="tn">Title</span><span>2. Sezon 10. Bölüm · 5 saat önce</span>
+     *   </div>
+     * and the trending list:
+     *   <a class="sr" href="/bolum/<slug>-<s>x<e>-c<NN>">
+     *     <span>1</span><img src="..."><span class="tn">Title</span>
+     *   </a>
+     * The regex accepts an optional -c<NN> suffix.
+     */
     private fun episodeCardFromAnchor(a: org.jsoup.nodes.Element): SearchResponse? {
         val href = a.attr("href").trim()
-        val m = Regex("^/bolum/(.+?)-(\\d+)x(\\d+)$").find(href) ?: return null
+        val m = Regex("^/bolum/(.+?)-(\\d+)x(\\d+)(?:-c\\d+)?$").find(href) ?: return null
         val slug = m.groupValues[1]
         val aria = a.attr("aria-label").trim()
 
-        // aria-label biçimi: "<Dizi>, 4. Sezon 6. Bölüm, dublaj"
+        // aria-label: "Title, 2. Sezon 10. Bölüm, 5 saat önce, altyazı"
         val parcalar = aria.split(",").map { it.trim() }.filter { it.isNotBlank() }
-        val seriesName = parcalar.firstOrNull { !it.startsWith("Son:") && !it.contains("Sezon") }
+        val seriesName = parcalar.firstOrNull {
+            !it.startsWith("Son:") &&
+                !it.contains("Sezon") &&
+                !it.contains("saat") &&
+                !it.contains("dakika")
+        } ?: a.selectFirst("span.tn")?.text()?.trim()
+            ?: (a.parent()?.selectFirst("span.tn")?.text()?.trim())
             ?: slug.replace('-', ' ')
 
         val bolumEtiketi = Regex("\\d+\\.\\s*Sezon\\s*\\d+\\.\\s*Bölüm").find(aria)?.value
             ?: a.select("span").map { it.text().trim() }
                 .firstOrNull { it.contains("Sezon") && it.contains("Bölüm") }
+            ?: (a.parent()?.select("span")?.map { it.text().trim() }
+                ?.firstOrNull { it.contains("Sezon") && it.contains("Bölüm") })
             ?: "${m.groupValues[2]}. Sezon ${m.groupValues[3]}. Bölüm"
 
         val title = "$seriesName - $bolumEtiketi"
@@ -154,6 +187,7 @@ class DiziPal : MainAPI() {
             ?: firstGroup(html, "\"poster\":\"([^\"]+)\"")
             ?: firstGroup(html, "\"cover\":\"([^\"]+)\"")
             ?: firstGroup(html, "\"image\":\"([^\"]+)\"")
+            ?: app.get(url).document.selectFirst("img[src]")?.attr("src")?.takeIf { it.isNotBlank() }
         val year = firstGroup(html, "\"mjYear\":\"((?:19|20)\\d{2})")?.toIntOrNull()
         val plot = firstGroup(html, "\"mjOverview\":\"(.*?)\",\"")
         val imdb = firstGroup(html, "\"mjImdb\":\"([0-9.]+)")
@@ -179,7 +213,7 @@ class DiziPal : MainAPI() {
         }
 
         val episodes = ArrayList<Episode>()
-        // 1) Klasik RSC sezon blokları
+        // 1) Classic RSC season blocks
         Regex(
             "\"no\":(\\d+),\"label\":\"[^\"]*\",\"href\":\"[^\"]*\",\"episodes\":\\[([^\\]]*)\\]"
         ).findAll(html).forEach { season ->
@@ -198,8 +232,7 @@ class DiziPal : MainAPI() {
                 }
         }
 
-        // 2) Yedek: Next.js App Router / yeni tema — bölüm linkleri /sezon-<N>/bolum-<M> veya
-        //    /bolum/<ad>-<N>-bolum biçiminde; sezon/sayfa alt URL'leri bölümlerle birlikte.
+        // 2) Fallback for the new theme: /sezon-<N>/bolum-<M> or /bolum/<slug>-<N>-bolum
         if (episodes.isEmpty()) {
             val govde = html.replace("\\\"", "\"")
             val hrefs = Regex("""href=["'](/[^"']*(?:-sezon-|sezon-\d+/bolum-|/bolum/)[^"']*)["']""")
@@ -261,7 +294,6 @@ class DiziPal : MainAPI() {
             }
             if (!seen.add(playerUrl)) return@forEach
 
-            // Host-specific decoders ported from the neowatch DiziPal family.
             val special = when {
                 playerUrl.contains("formationfeed") -> DpJwKaynak()
                 playerUrl.contains("streamcorecdn") -> DpStreamCore()
@@ -280,7 +312,6 @@ class DiziPal : MainAPI() {
             val iframe = runCatching { app.get(playerUrl, referer = "$mainUrl/").text }.getOrNull()
                 ?: return@forEach
 
-            // New "np" player (sn./four.dplayerXX.site): encrypted-ish gate + HLS masters.
             if (iframe.contains("NP_CONFIG")) {
                 runCatching {
                     DpNpPlayer().getUrl(playerUrl, "$mainUrl/", subtitleCallback) { link ->
@@ -292,8 +323,6 @@ class DiziPal : MainAPI() {
 
             val token = Regex("openPlayer\\('([^']+)'").find(iframe)?.groupValues?.get(1)
 
-            // Unknown player layout: try our own ContentX/NP_CONFIG decoder first; if it
-            // emits nothing, fall through to the extractor registry instead of giving up.
             if (token == null) {
                 var emitted = false
                 runCatching {
@@ -340,15 +369,20 @@ class DiziPal : MainAPI() {
     // ── poster extraction ────────────────────────────────────────────────
 
     /**
-     * Kart elementinden poster URL'si çıkarır. Yeni Turbopack teması posterleri
-     * src / data-src / srcset / data-srcset / background-image üzerinden verebiliyor;
-     * hepsi sırayla denenir, ilk dolu olan döner.
+     * Extract a poster URL from a card element.
+     *
+     * Important for the current DiziPal theme:
+     *  - Series/movie cards wrap the img directly inside <a class="tc">.
+     *  - Episode cards use an empty overlay link <a class="ecl">; the img lives in the
+     *    parent <div class="ec">, so we fall back to card.parent() when no img is present.
+     *  - <img> may carry the URL on src, data-src, data-original, data-lazy-src, data-image
+     *    or srcset/data-srcset; background-image: url(...) is also checked.
      */
     private fun posterFromCard(card: org.jsoup.nodes.Element): String? {
-        // 1) Doğrudan <img> (veya <picture> içindeki <img>)
-        val img = card.selectFirst("img")
+        val scope = if (card.selectFirst("img") != null) card else (card.parent() ?: card)
+
+        val img = scope.selectFirst("img")
         if (img != null) {
-            // srcset varsa en yüksek çözünürlüklü adayı seç
             val srcset = img.attr("srcset").ifBlank { img.attr("data-srcset") }
             if (srcset.isNotBlank()) {
                 srcset.split(",")
@@ -362,28 +396,21 @@ class DiziPal : MainAPI() {
             }
         }
 
-        // 2) <picture><source srcset="...">
-        card.selectFirst("source[srcset], source[data-srcset]")?.let { src ->
+        scope.selectFirst("source[srcset], source[data-srcset]")?.let { src ->
             val v = src.attr("srcset").ifBlank { src.attr("data-srcset") }.trim()
             if (v.isNotBlank()) return absolutePoster(v.substringBefore(" ").trim())
         }
 
-        // 3) background-image: url(...)
-        val bg = card.attr("style") + " " +
-            (card.selectFirst("[style*=background-image]")?.attr("style") ?: "")
+        val bg = scope.attr("style") + " " +
+            (scope.selectFirst("[style*=background-image]")?.attr("style") ?: "")
         Regex("""url\(['"]?([^'")]+)['"]?\)""").find(bg)?.groupValues?.get(1)
             ?.takeIf { it.isNotBlank() && !it.startsWith("data:") }
-            ?.let { return absolutePoster(it) }
-
-        // 4) <meta itemprop="image"> / og:image fallback (kart içinde nadir ama olabilir)
-        card.selectFirst("meta[itemprop=image]")?.attr("content")
-            ?.takeIf { it.isNotBlank() }
             ?.let { return absolutePoster(it) }
 
         return null
     }
 
-    /** Protokol-göreli (//cdn...) ve göreli (/upload/...) URL'leri mutlaklaştırır. */
+    /** Make relative / protocol-relative URLs absolute against mainUrl. */
     private fun absolutePoster(u: String): String {
         val s = u.trim()
         return when {
@@ -398,11 +425,6 @@ class DiziPal : MainAPI() {
 
     private data class DpSource(val label: String, val href: String)
 
-    /**
-     * player.sources → (etiket, href). Anahtar sırasına ve bitişikliğe bağlı değil:
-     * "player":{ içindeki "sources" dizisi parantez eşleştirmeyle alınır, her üye
-     * kendi içinde label/href aranır. (neowatch Rsc.kaynaklar portu)
-     */
     private fun parseSources(raw: String): List<DpSource> {
         val playerPos = raw.indexOf("\"player\":{").takeIf { it >= 0 } ?: return emptyList()
         val arrPos = raw.indexOf("\"sources\":", playerPos)
@@ -415,12 +437,6 @@ class DiziPal : MainAPI() {
         }.toList()
     }
 
-    /**
-     * RSC'deki player.enc {ciphertext,iv,salt} + "k" parolasıyla iframe adresini çözer.
-     * Anahtar sırasına/bitişikliğe bağlı değil: enc nesnesi parantez eşleştirmeyle alınır,
-     * "k" enc konumundan sonraki ilk eşleşmeden okunur; "k" yoksa ya da çözüm başarısızsa
-     * site paketindeki sabit parola (DpRmk.PAROLA) denenir. (neowatch oynaticiCoz portu)
-     */
     private fun decryptPlayer(raw: String): String? {
         val playerPos = raw.indexOf("\"player\":{").takeIf { it >= 0 } ?: return null
         val encPos = raw.indexOf("\"enc\":", playerPos).takeIf { it >= 0 } ?: return null
@@ -437,11 +453,9 @@ class DiziPal : MainAPI() {
                 String(cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP)), Charsets.UTF_8).trim()
             }.getOrNull()?.let { return it }
         }
-        // Sabit parola yedeği: DpRmk.decrypt enc nesnesini PAROLA ile çözer.
         return DpRmk.decrypt(encObj)?.trim()
     }
 
-    /** [bas] konumundan itibaren ilk {…} ya da […] bloğunu dize kaçışlarına dikkat ederek döndürür. */
     private fun jsonBlock(s: String, from: Int): String? {
         var i = from
         while (i < s.length && s[i] != '{' && s[i] != '[') {
@@ -466,7 +480,6 @@ class DiziPal : MainAPI() {
         return null
     }
 
-    /** [bas] konumundaki açılış tırnağından kapanış tırnağına kadar atlar; kapanış sonrası konumu döndürür. */
     private fun skipString(s: String, from: Int): Int {
         var i = from
         while (i < s.length) {
@@ -479,7 +492,6 @@ class DiziPal : MainAPI() {
         return i
     }
 
-    /** PBKDF2-HMAC-SHA512 done by hand: the platform SecretKeyFactory variant needs API 26. */
     private fun pbkdf2Sha512(password: ByteArray, salt: ByteArray, iterations: Int, dkLen: Int): ByteArray {
         val mac = Mac.getInstance("HmacSHA512")
         mac.init(SecretKeySpec(password, "HmacSHA512"))
@@ -525,7 +537,6 @@ class DiziPal : MainAPI() {
             out.startsWith("http://") || out.startsWith("https://") -> out
             out.startsWith("//") -> "https:$out"
             out.isBlank() -> out
-            // Şemasız gelen oynatıcı adresleri (sn.dplayer*.site/...) app.get'te patlıyordu.
             else -> "https://$out"
         }
     }
