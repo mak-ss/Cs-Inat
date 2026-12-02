@@ -1,4 +1,4 @@
-package com.panates
+package com.Blockades
 
 import android.util.Log
 import com.lagradost.cloudstream3.SubtitleFile
