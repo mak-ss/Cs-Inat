@@ -1,7 +1,7 @@
 // `[data-rm-k]` payload decoder used by the newer DiziPal templates.
 // CryptoJS: PBKDF2-HMAC-SHA512 (999 rounds, 256 bit) + AES-CBC.
 
-package com.panates
+package com.Blockades
 
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.ObjectMapper
