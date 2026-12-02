@@ -5,7 +5,7 @@
 //   StreamCore  – `const src = '/play.m3u8?id=…'` HLS + tracksData.subtitles
 //   VideoPlays  – /player.html?video=<id> token flow used by Dizipal Orijinal
 
-package com.panates
+package com.Blockades
 
 import android.util.Log
 import com.fasterxml.jackson.annotation.JsonProperty
