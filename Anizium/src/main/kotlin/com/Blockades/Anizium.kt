@@ -16,7 +16,7 @@ import java.util.TimeZone
  * Site: https://anizium.co
  * Özellik: 4K (2160p), Resmi REST API, Çoklu Altyazı Dilleri ve TR Dublaj desteği
  */
-class AniziumProvider : MainAPI() {
+class Anizium : MainAPI() {
 
     override var mainUrl = "https://anizium.co"
     override var name = "Anizium"
