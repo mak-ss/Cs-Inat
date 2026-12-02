@@ -1,5 +1,3 @@
-// ! Bu araç @Blockades tarafından | @Cs-Inat için yazılmıştır.
-
 package com.Blockades
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
@@ -18,7 +16,7 @@ import java.util.TimeZone
  * Site: https://anizium.co
  * Özellik: 4K (2160p), Resmi REST API, Çoklu Altyazı Dilleri ve TR Dublaj desteği
  */
-class Anizium : MainAPI() {
+class AniziumProvider : MainAPI() {
 
     override var mainUrl = "https://anizium.co"
     override var name = "Anizium"
@@ -26,21 +24,35 @@ class Anizium : MainAPI() {
     override var lang = "tr"
     override val supportedTypes = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
 
-    private val apiHost = "https://api.anizium.co"
+    private var apiHost = "https://api.anizium.co"
     private val tokenKey = "hlxjl1c2w281ax473rt1ofgrvhyjvi"
+    private val modernUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
 
     private var isInitialized = false
+    private var lastInitAttempt = 0L
 
     private suspend fun ensureInit() {
-        if (isInitialized) return
-        isInitialized = true
+        val now = System.currentTimeMillis()
+        if (isInitialized || (now - lastInitAttempt < 60_000L)) return
+        lastInitAttempt = now
         try {
             val config = app.get(
-                "https://raw.githubusercontent.com/ulgenzade/ulgencs3/master/domains.json",
+                "https://gitlab.com/ulgenzade/ulgencs3/-/raw/master/domains.json",
                 timeout = 5
             ).text
-            org.json.JSONObject(config).optString("anizium")
-                ?.takeIf { it.isNotBlank() }?.let { mainUrl = it }
+            val json = org.json.JSONObject(config)
+            json.optString("anizium")
+                .trimEnd('/')
+                .takeIf { it.isNotBlank() }
+                ?.let { newDomain ->
+                    mainUrl = newDomain
+                    val host = newDomain.removePrefix("https://").removePrefix("http://")
+                        .substringBefore("/").removePrefix("www.")
+                    if (host.isNotBlank()) {
+                        apiHost = "https://api.$host"
+                    }
+                }
+            isInitialized = true
         } catch (_: Exception) { }
     }
 
@@ -66,7 +78,7 @@ class Anizium : MainAPI() {
 
     private fun getApiHeaders(): Map<String, String> {
         return mapOf(
-            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "User-Agent" to modernUserAgent,
             "Origin" to mainUrl,
             "Referer" to "$mainUrl/",
             "Cf-Control" to getCfControl(),
@@ -299,9 +311,12 @@ class Anizium : MainAPI() {
         }
 
         // DOM Fallback
-        val doc = app.get(url, headers = getApiHeaders()).document
+        val doc = runCatching {
+            app.get(url, headers = getApiHeaders()).document
+        }.getOrNull() ?: return null
         val title = doc.selectFirst("h1.content-title, h2.anime-title, h1")?.text()?.trim() ?: "Anime"
-        val poster = fixUrlNull(doc.selectFirst("div.content-poster img, img.anime-poster")?.attr("src"))
+        val posterEl = doc.selectFirst("div.content-poster img, img.anime-poster")
+        val poster = fixUrlNull(posterEl?.attr("data-src")?.ifBlank { posterEl.attr("src") })
         val description = doc.selectFirst("div.content-desc, p.anime-desc")?.text()?.trim()
 
         val rawEpisodes = doc.select("div.episode-list a, ul.bolumler li a, a[href*='bolum']").mapNotNull { el ->
@@ -363,6 +378,7 @@ class Anizium : MainAPI() {
                 }
 
                 // 3. Orijinal ve Türkçe Dublaj Video Akışlarını Ekle (4K, 1080p, 720p)
+                var linksFound = false
                 sortedGroups?.forEach { grp ->
                     val isTrDub = grp.group?.contains("trdub", ignoreCase = true) == true ||
                             grp.name?.contains("trdub", ignoreCase = true) == true ||
@@ -381,9 +397,11 @@ class Anizium : MainAPI() {
                         val q = item.quality ?: 1080
                         val qualValue = when (q) {
                             2160 -> Qualities.P2160.value
+                            1440 -> Qualities.P1440.value
                             1080 -> Qualities.P1080.value
                             720  -> Qualities.P720.value
                             480  -> Qualities.P480.value
+                            360  -> Qualities.P360.value
                             else -> Qualities.Unknown.value
                         }
                         val qLabel = if (q >= 2160) "4K (2160p)" else "${q}p"
@@ -395,39 +413,58 @@ class Anizium : MainAPI() {
                                 url = link,
                                 type = if (link.contains("m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
                             ) {
+                                this.referer = "$mainUrl/"
                                 this.quality = qualValue
                                 this.headers = mapOf(
                                     "Referer" to "$mainUrl/",
-                                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                                    "Origin" to mainUrl,
+                                    "User-Agent" to modernUserAgent
                                 )
                             }
                         )
+                        linksFound = true
                     }
                 }
-                return true
+                if (linksFound) return true
             }
         }
 
         // DOM Fallback
-        val doc = app.get(data, headers = getApiHeaders()).document
+        var linksFound = false
+        val wrappedCallback: (ExtractorLink) -> Unit = { link ->
+            linksFound = true
+            callback(link)
+        }
+        val doc = runCatching {
+            app.get(data, headers = getApiHeaders()).document
+        }.getOrNull() ?: return false
         doc.select("source[src]").forEach { source ->
             val src = fixUrlNull(source.attr("src")) ?: return@forEach
-            callback(
+            wrappedCallback(
                 newExtractorLink(
                     source = name,
                     name = "$name [Direct]",
                     url = src,
                     type = if (src.contains("m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                )
+                ) {
+                    this.referer = "$mainUrl/"
+                    this.headers = mapOf(
+                        "Referer" to "$mainUrl/",
+                        "Origin" to mainUrl,
+                        "User-Agent" to modernUserAgent
+                    )
+                }
             )
         }
 
         doc.select("iframe[src]").forEach { iframe ->
             val src = fixUrlNull(iframe.attr("src")) ?: return@forEach
-            loadExtractor(src, mainUrl, subtitleCallback, callback)
+            if (loadExtractor(src, "$mainUrl/", subtitleCallback, wrappedCallback)) {
+                linksFound = true
+            }
         }
 
-        return true
+        return linksFound
     }
 
     // -------------------------------------------------------------------------
@@ -547,7 +584,8 @@ class Anizium : MainAPI() {
         val a = selectFirst("a") ?: return null
         val href = fixUrlNull(a.attr("href")) ?: return null
         val title = selectFirst("h3, h4, div.title, span.title")?.text()?.trim() ?: a.text().trim()
-        val img = selectFirst("img")?.attr("data-src") ?: selectFirst("img")?.attr("src")
+        val imgEl = selectFirst("img")
+        val img = imgEl?.attr("data-src")?.ifBlank { imgEl.attr("src") }
         return newAnimeSearchResponse(title, href, TvType.Anime) {
             this.posterUrl = fixUrlNull(img)
         }
