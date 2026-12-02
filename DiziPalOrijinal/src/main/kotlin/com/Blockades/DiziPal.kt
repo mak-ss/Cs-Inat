@@ -13,7 +13,7 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * dizipal15xx.com (see domainCandidates) — Next.js App Router (Turbopack) rewrite.
+ * dizipal1600.com — Next.js App Router (Turbopack) rewrite.
  *
  * The site renders server components, so every page ships its data as an escaped RSC
  * flight payload (`self.__next_f.push([1,"..."])`). Cards are plain anchors:
@@ -29,15 +29,10 @@ import javax.crypto.spec.SecretKeySpec
  */
 class DiziPal : MainAPI() {
     /**
-     * The site rotates its numbered domain every few weeks. Candidates are probed once per
-     * app session (see [ensureDomain]) and mainUrl is pointed at the first one that answers,
-     * so a rotation no longer needs an emergency plugin release.
+     * Fixed domain — only dizipal1600.com is used. No rotation probing.
      */
     private val domainCandidates = listOf(
-        "https://dizipal1600.com", "https://dizipal1606.com", "https://dizipal1605.com",
-        "https://dizipal1604.com", "https://dizipal1603.com", "https://dizipal1602.com",
-        "https://dizipal1601.com", "https://dizipal1600.com", "https://dizipal1599.com",
-        "https://dizipal1598.com", "https://dizipal1597.com", "https://dizipal1596.com"
+        "https://dizipal1600.com"
     )
 
     override var mainUrl = domainCandidates.first()
@@ -76,23 +71,11 @@ class DiziPal : MainAPI() {
     @Volatile private var domainProbed = false
 
     /**
-     * Probe the candidate domains once and keep the first whose homepage lists series cards.
-     * A dead DNS or a parked page both fail the "/series/" content check. If nothing answers
-     * (temporary outage) we keep the first candidate and still mark probed, to avoid probing
-     * on every request; a plugin reload re-probes.
+     * With a single fixed domain there is nothing to probe; mainUrl is already correct.
+     * Kept as a no-op so call sites stay unchanged.
      */
     private suspend fun ensureDomain() {
         if (domainProbed) return
-        for (d in domainCandidates) {
-            val ok = runCatching {
-                val res = app.get(d, timeout = 8L)
-                res.isSuccessful && res.text.contains("/series/")
-            }.getOrDefault(false)
-            if (ok) {
-                mainUrl = d
-                break
-            }
-        }
         domainProbed = true
     }
 
@@ -118,7 +101,7 @@ class DiziPal : MainAPI() {
             ?: aria.substringBefore(",").trim().takeIf { it.isNotBlank() }
             ?: a.text().trim().takeIf { it.isNotBlank() }
             ?: return null
-        val poster = DpResim.kart(a)
+        val poster = posterFromCard(a)
         val year = Regex("\\b(19|20)\\d{2}\\b").find(aria)?.value?.toIntOrNull()
             ?: Regex("\\b(19|20)\\d{2}\\b").find(a.text())?.value?.toIntOrNull()
 
@@ -153,7 +136,7 @@ class DiziPal : MainAPI() {
             ?: "${m.groupValues[2]}. Sezon ${m.groupValues[3]}. Bölüm"
 
         val title = "$seriesName - $bolumEtiketi"
-        val poster = DpResim.kart(a)
+        val poster = posterFromCard(a)
         return newTvSeriesSearchResponse(title, "$mainUrl/series/$slug", TvType.TvSeries) {
             this.posterUrl = poster
         }
@@ -168,6 +151,9 @@ class DiziPal : MainAPI() {
             ?: app.get(url).document.selectFirst("h1")?.text()?.trim()
             ?: return null
         val poster = firstGroup(html, "\"mjPoster\":\"([^\"]+)\"")
+            ?: firstGroup(html, "\"poster\":\"([^\"]+)\"")
+            ?: firstGroup(html, "\"cover\":\"([^\"]+)\"")
+            ?: firstGroup(html, "\"image\":\"([^\"]+)\"")
         val year = firstGroup(html, "\"mjYear\":\"((?:19|20)\\d{2})")?.toIntOrNull()
         val plot = firstGroup(html, "\"mjOverview\":\"(.*?)\",\"")
         val imdb = firstGroup(html, "\"mjImdb\":\"([0-9.]+)")
@@ -350,6 +336,63 @@ class DiziPal : MainAPI() {
         extractorData = link.extractorData,
         type = link.type
     )
+
+    // ── poster extraction ────────────────────────────────────────────────
+
+    /**
+     * Kart elementinden poster URL'si çıkarır. Yeni Turbopack teması posterleri
+     * src / data-src / srcset / data-srcset / background-image üzerinden verebiliyor;
+     * hepsi sırayla denenir, ilk dolu olan döner.
+     */
+    private fun posterFromCard(card: org.jsoup.nodes.Element): String? {
+        // 1) Doğrudan <img> (veya <picture> içindeki <img>)
+        val img = card.selectFirst("img")
+        if (img != null) {
+            // srcset varsa en yüksek çözünürlüklü adayı seç
+            val srcset = img.attr("srcset").ifBlank { img.attr("data-srcset") }
+            if (srcset.isNotBlank()) {
+                srcset.split(",")
+                    .map { it.trim().substringBefore(" ").trim() }
+                    .lastOrNull { it.isNotBlank() && !it.startsWith("data:") }
+                    ?.let { return absolutePoster(it) }
+            }
+            for (attr in listOf("src", "data-src", "data-original", "data-lazy-src", "data-image")) {
+                val v = img.attr(attr).trim()
+                if (v.isNotBlank() && !v.startsWith("data:")) return absolutePoster(v)
+            }
+        }
+
+        // 2) <picture><source srcset="...">
+        card.selectFirst("source[srcset], source[data-srcset]")?.let { src ->
+            val v = src.attr("srcset").ifBlank { src.attr("data-srcset") }.trim()
+            if (v.isNotBlank()) return absolutePoster(v.substringBefore(" ").trim())
+        }
+
+        // 3) background-image: url(...)
+        val bg = card.attr("style") + " " +
+            (card.selectFirst("[style*=background-image]")?.attr("style") ?: "")
+        Regex("""url\(['"]?([^'")]+)['"]?\)""").find(bg)?.groupValues?.get(1)
+            ?.takeIf { it.isNotBlank() && !it.startsWith("data:") }
+            ?.let { return absolutePoster(it) }
+
+        // 4) <meta itemprop="image"> / og:image fallback (kart içinde nadir ama olabilir)
+        card.selectFirst("meta[itemprop=image]")?.attr("content")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return absolutePoster(it) }
+
+        return null
+    }
+
+    /** Protokol-göreli (//cdn...) ve göreli (/upload/...) URL'leri mutlaklaştırır. */
+    private fun absolutePoster(u: String): String {
+        val s = u.trim()
+        return when {
+            s.startsWith("http://") || s.startsWith("https://") -> s
+            s.startsWith("//") -> "https:$s"
+            s.startsWith("/") -> "$mainUrl$s"
+            else -> "$mainUrl/$s"
+        }
+    }
 
     // ── player payload ────────────────────────────────────────────────────
 
