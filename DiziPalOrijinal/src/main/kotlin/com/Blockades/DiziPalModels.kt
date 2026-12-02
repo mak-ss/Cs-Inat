@@ -1,4 +1,4 @@
-package com.panates
+package com.Blockades
 
 import com.fasterxml.jackson.annotation.JsonProperty
 
