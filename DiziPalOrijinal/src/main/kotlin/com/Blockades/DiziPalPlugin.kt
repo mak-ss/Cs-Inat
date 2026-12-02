@@ -1,19 +1,12 @@
 package com.Blockades
 
+import android.content.Context
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
-import android.content.Context
 
 @CloudstreamPlugin
-class DiziPalPlugin: Plugin() {
+class DizipalPlugin : Plugin() {
     override fun load(context: Context) {
-        registerMainAPI(DiziPal())
-        registerExtractorAPI(DpSnHotlinger())
-        registerExtractorAPI(DpHotlinger())
-        registerExtractorAPI(DpContentX())
-        registerExtractorAPI(DpJwKaynak())
-        registerExtractorAPI(DpStreamCore())
-        registerExtractorAPI(DpVideoPlays())
-        registerExtractorAPI(DpNpPlayer())
+        registerMainAPI(Dizipal())
     }
 }
