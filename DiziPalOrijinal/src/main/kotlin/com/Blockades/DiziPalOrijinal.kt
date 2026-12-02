@@ -1,528 +1,502 @@
-package com.Blockades
+package com.panates
 
 import android.util.Base64
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.utils.*
-import org.json.JSONObject
-import org.jsoup.nodes.Element
-import java.net.URI
-import java.net.URLEncoder
+import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.loadExtractor
+import com.lagradost.cloudstream3.utils.newExtractorLink
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * DiziPal Sağlayıcısı
+ * dizipal16xx.com (see domainCandidates) — Next.js App Router (Turbopack) rewrite.
  *
- * Site: https://dizipal2163.com (Dinamik)
- * İçerik: Popüler Yerli/Yabancı Diziler, Filmler, Netflix, Exxen, BluTV vb. platformlar
- * Oynatıcı: AES-CBC şifreli ajax-player-config çözücüsü ile doğrudan M3U8 ve altyazılar
+ * The site renders server components, so every page ships its data as an escaped RSC
+ * flight payload (`self.__next_f.push([1,"..."])`). Cards are plain anchors:
+ *   series -> a.tc[href=/series/<slug>]      movies -> a.tc[href=/movies/<slug>]
+ *   episodes -> a.sr[href=/bolum/<slug>-<s>x<e>]
+ * Search lives at /arama-yap?s=<query> (the /arama?q= route is client-side only and 404s).
+ *
+ * Playback: the player config holds an AES-256-CBC blob (`enc`) plus the password (`k`):
+ *   key = PBKDF2-HMAC-SHA512(k, salt, iterations = 999, dkLen = 32)
+ * decrypted value is a player URL such as `//sn.dplayer82.site/iframe.php?v=<id>`, which is
+ * rewritten to sn.hotlinger.com (same ContentX player, reachable) and handed to the bundled
+ * DpSnHotlinger extractor.
  */
 class DiziPalOrijinal : MainAPI() {
+    /**
+     * The site rotates its numbered domain every few weeks. Candidates are probed once per
+     * app session (see [ensureDomain]) and mainUrl is pointed at the first one that answers,
+     * so a rotation no longer needs an emergency plugin release.
+     */
+    private val domainCandidates = listOf(
+        "https://dizipal1607.com", "https://dizipal1606.com", "https://dizipal1605.com",
+        "https://dizipal1604.com", "https://dizipal1603.com", "https://dizipal1602.com",
+        "https://dizipal1601.com", "https://dizipal1600.com",
+    )
 
-    override var mainUrl = "https://dizipal2163.com"
+    override var mainUrl = domainCandidates.first()
     override var name = "DiziPalOrijinal"
     override val hasMainPage = true
     override var lang = "tr"
-    override val hasQuickSearch = true
-    override val supportedTypes = setOf(TvType.TvSeries, TvType.Movie)
+    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
 
-    override var sequentialMainPage = true
-
-    private val userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
-
-    private val commonHeaders: Map<String, String>
-        get() = mapOf(
-            "User-Agent" to userAgent,
-            "Referer" to "$mainUrl/",
-            "Origin" to mainUrl.trimEnd('/')
-        )
-
-    private var isInitialized = false
-    private var lastInitAttempt = 0L
-
-    private suspend fun ensureInit() {
-        if (isInitialized) return
-        val now = System.currentTimeMillis()
-        if (now - lastInitAttempt < 60_000L) return
-        lastInitAttempt = now
-
-        val domainSources = listOf(
-            "https://gitlab.com/ulgenzade/ulgencs3/-/raw/master/domains.json",
-            "https://codeberg.org/Ulgenzade/ulgencs3/raw/branch/master/domains.json"
-        )
-        for (sourceUrl in domainSources) {
-            try {
-                val config = app.get(sourceUrl, timeout = 5).text
-                val json = JSONObject(config)
-                isInitialized = true
-                json.optString("dizipal")
-                    .trim()
-                    .trimEnd('/')
-                    .takeIf { it.isNotBlank() && it.startsWith("http") }
-                    ?.let { mainUrl = it }
-                break
-            } catch (_: Exception) { }
-        }
-
-        val probe = runCatching {
-            app.get(
-                mainUrl,
-                headers = mapOf("User-Agent" to userAgent),
-                allowRedirects = true,
-                timeout = 5
-            )
-        }.getOrNull()
-
-        if (probe != null && probe.code in 200..399) {
-            extractOriginIfChanged(probe.url, mainUrl)?.let { mainUrl = it }
-        } else {
-            val match = Regex("""^(https?://[^0-9]+)(\d+)(\.[^/]+)$""").find(mainUrl)
-            val currentNum = match?.groupValues?.getOrNull(2)?.toIntOrNull()
-            if (match != null && currentNum != null) {
-                val prefix = match.groupValues[1]
-                val suffix = match.groupValues[3]
-                for (offset in 1..10) {
-                    val candidate = "$prefix${currentNum + offset}$suffix"
-                    val check = runCatching {
-                        app.get(
-                            candidate,
-                            headers = mapOf("User-Agent" to userAgent),
-                            allowRedirects = true,
-                            timeout = 5
-                        )
-                    }.getOrNull()
-                    if (check != null && check.code == 200) {
-                        mainUrl = originFromUrl(check.url, candidate)
-                        break
-                    }
-                }
-            }
-        }
-    }
-
-    private fun extractOriginIfChanged(finalUrl: String, currentUrl: String): String? {
-        return runCatching {
-            val finalUri = URI(finalUrl)
-            val currentUri = URI(currentUrl)
-            val finalHost = finalUri.host
-            val currentHost = currentUri.host
-            if (!finalHost.isNullOrBlank() && !finalHost.equals(currentHost, ignoreCase = true)) {
-                "${finalUri.scheme ?: "https"}://$finalHost"
-            } else null
-        }.getOrNull()
-    }
-
-    private fun originFromUrl(url: String, fallback: String): String {
-        return runCatching {
-            val uri = URI(url)
-            val host = uri.host
-            if (!host.isNullOrBlank()) "${uri.scheme ?: "https"}://$host" else fallback.trimEnd('/')
-        }.getOrElse { fallback.trimEnd('/') }
-    }
-
-    override val mainPage = mainPageOf(
-        "/" to "Son Eklenenler",
-        "/bolumler" to "Son Bölümler",
-        "/diziler" to "Diziler",
-        "/filmler" to "Filmler",
-        "/platform/netflix" to "Netflix",
-        "/platform/exxen" to "Exxen",
-        "/platform/blutv" to "BluTV",
-        "/platform/disney-plus" to "Disney+",
-        "/platform/prime-video" to "Amazon Prime",
-        "/platform/tabii" to "Tabii",
-        "/platform/gain" to "Gain"
+    override val mainPage = listOf(
+        MainPageData("Anasayfa", "$mainUrl/"),
+        MainPageData("Yeni Bölümler", "$mainUrl/yeni-eklenen-dizi-bolumler"),
+        MainPageData("Yabancı Diziler", "$mainUrl/yabanci-dizi-izle"),
+        MainPageData("Filmler", "$mainUrl/film-izle"),
+        MainPageData("Platform Bölümleri", "$mainUrl/platform-bolumler"),
+        MainPageData("Keşfet", "$mainUrl/kesfet"),
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        ensureInit()
-        return try {
-            val targetUrl = if (request.data.startsWith("http")) request.data else "$mainUrl${request.data}"
-            val doc = app.get(targetUrl, headers = commonHeaders).document
-            val home = if (request.data.contains("/bolumler")) {
-                val items = doc.select("div.episodes-list-grid a, div.latest-episodes-section a, a.episode-list-item")
-                    .mapNotNull { it.toSonBolumler() }
-                if (items.isEmpty()) {
-                    doc.select("div.content-card, a.content-card, div.trending-item, a[href*='/dizi/'], a[href*='/film/']")
-                        .mapNotNull { it.toDiziler() }
-                } else items
-            } else {
-                doc.select("div.content-card, a.content-card, div.trending-item, div.content-grid > div, ul.content-grid > li, a[href*='/dizi/'], a[href*='/film/']")
-                    .mapNotNull { it.toDiziler() }
-            }.distinctBy { it.url }
+        ensureDomain()
+        if (page > 1) return newHomePageResponse(request.name, emptyList())
+        // mainPage URLs were baked with the first candidate at construction; remap to the live domain.
+        val doc = app.get(request.data.replace(domainCandidates.first(), mainUrl)).document
+        val items = LinkedHashMap<String, SearchResponse>()
 
-            newHomePageResponse(HomePageList(request.name, home), hasNext = false)
-        } catch (_: Exception) {
-            newHomePageResponse(HomePageList(request.name, emptyList()), hasNext = false)
+        doc.select("a.tc[href]").forEach { card ->
+            val item = cardFromAnchor(card) ?: return@forEach
+            items.putIfAbsent(item.url, item)
         }
+        doc.select("a.sr[href^=/bolum/], a.ecl[href^=/bolum/], a.mwr[href^=/bolum/]").forEach { card ->
+            val item = episodeCardFromAnchor(card) ?: return@forEach
+            items.putIfAbsent(item.url, item)
+        }
+        return newHomePageResponse(request.name, items.values.toList())
     }
 
-    private fun Element.toSonBolumler(): SearchResponse? {
-        val name = selectFirst(".ep-title")?.text()?.trim()
-            ?: selectFirst(".card-title")?.text()?.trim()
-            ?: selectFirst("h3")?.text()?.trim()
-            ?: return null
-        val episode = selectFirst(".ep-info")?.text()?.trim()?.replace(". Sezon ", "x")?.replace(". Bölüm", "") ?: ""
-        val title = if (episode.isNotBlank()) "$name $episode" else name
+    @Volatile private var domainProbed = false
 
-        val a = if (tagName() == "a") this else selectFirst("a") ?: return null
-        val href = fixUrlNull(a.attr("href")) ?: return null
-        val imgEl = selectFirst("img")
-        val posterUrl = fixUrlNull(
-            imgEl?.attr("data-src")?.ifBlank { imgEl.attr("src") }
-                ?: imgEl?.attr("src")
-        )
-
-        val seriesUrl = href
-            .replace(Regex("-\\d+-sezon-\\d+-bolum.*$"), "")
-            .replace("/bolum/", "/dizi/")
-
-        return newTvSeriesSearchResponse(title, seriesUrl, TvType.TvSeries) {
-            this.posterUrl = posterUrl
-        }
-    }
-
-    private fun Element.toDiziler(): SearchResponse? {
-        val a = if (tagName() == "a") this else selectFirst("a") ?: return null
-        val title = selectFirst("div.card-title")?.text()?.trim()
-            ?: selectFirst("div.card-info h3")?.text()?.trim()
-            ?: selectFirst("h3")?.text()?.trim()
-            ?: selectFirst(".title")?.text()?.trim()
-            ?: a.attr("title").takeIf { it.isNotBlank() }
-            ?: a.text().trim().takeIf { it.isNotBlank() }
-            ?: return null
-
-        val href = fixUrlNull(a.attr("href")) ?: return null
-        val img = selectFirst("img")
-        val posterUrl = fixUrlNull(
-            img?.attr("data-src")?.ifBlank {
-                img.attr("src").ifBlank { img.attr("data-original") }
-            }
-        )
-
-        val isMovie = href.contains("/film/")
-        return if (isMovie) {
-            newMovieSearchResponse(title, href, TvType.Movie) {
-                this.posterUrl = posterUrl
-            }
-        } else {
-            newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
-                this.posterUrl = posterUrl
+    /**
+     * Probe the candidate domains once and keep the first whose homepage lists series cards.
+     * A dead DNS or a parked page both fail the "/series/" content check. If nothing answers
+     * (temporary outage) we keep the first candidate and still mark probed, to avoid probing
+     * on every request; a plugin reload re-probes.
+     */
+    private suspend fun ensureDomain() {
+        if (domainProbed) return
+        for (d in domainCandidates) {
+            val ok = runCatching {
+                val res = app.get(d, timeout = 8L)
+                res.isSuccessful && res.text.contains("/series/")
+            }.getOrDefault(false)
+            if (ok) {
+                mainUrl = d
+                break
             }
         }
+        domainProbed = true
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        ensureInit()
-        return try {
-            val encodedQuery = URLEncoder.encode(query.trim(), "UTF-8")
-            val searchUrl = "$mainUrl/ajax-search?q=$encodedQuery"
-            val responseRaw = app.get(
-                searchUrl,
-                headers = commonHeaders + mapOf(
-                    "Accept" to "application/json, text/javascript, */*; q=0.01",
-                    "X-Requested-With" to "XMLHttpRequest"
-                ),
-                referer = "$mainUrl/"
-            )
+        ensureDomain()
+        val doc = app.get("$mainUrl/arama-yap", params = mapOf("s" to query)).document
+        val out = LinkedHashMap<String, SearchResponse>()
+        doc.select("a.tc[href], a[href^=/series/], a[href^=/movies/]").forEach { card ->
+            val item = cardFromAnchor(card) ?: return@forEach
+            out.putIfAbsent(item.url, item)
+        }
+        return out.values.toList()
+    }
 
-            val jsonResponse = AppUtils.tryParseJson<DizipalSearchData>(responseRaw.text) ?: return emptyList()
-            val searchResponses = mutableListOf<SearchResponse>()
+    private fun cardFromAnchor(a: org.jsoup.nodes.Element): SearchResponse? {
+        val href = a.attr("href").trim()
+        val isMovie = href.startsWith("/movies/")
+        if (!isMovie && !href.startsWith("/series/")) return null
+        val fullUrl = "$mainUrl$href"
+        val aria = a.attr("aria-label")
+        val label = a.selectFirst("span.tt")?.text()?.trim()
+        val title = label?.takeIf { it.isNotBlank() }
+            ?: aria.substringBefore(",").trim().takeIf { it.isNotBlank() }
+            ?: a.text().trim().takeIf { it.isNotBlank() }
+            ?: return null
+        val poster = DpResim.kart(a)
+        val year = Regex("\\b(19|20)\\d{2}\\b").find(aria)?.value?.toIntOrNull()
+            ?: Regex("\\b(19|20)\\d{2}\\b").find(a.text())?.value?.toIntOrNull()
 
-            jsonResponse.results?.forEach { item ->
-                val title = item.title?.takeIf { it.isNotBlank() } ?: return@forEach
-                val url = fixUrlNull(item.url) ?: return@forEach
-                val poster = fixUrlNull(item.poster)
-
-                if (item.type.equals("Dizi", ignoreCase = true)) {
-                    searchResponses.add(
-                        newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
-                            this.posterUrl = poster
-                            this.year = item.year
-                        }
-                    )
-                } else {
-                    searchResponses.add(
-                        newMovieSearchResponse(title, url, TvType.Movie) {
-                            this.posterUrl = poster
-                            this.year = item.year
-                        }
-                    )
-                }
+        return if (isMovie) {
+            newMovieSearchResponse(title, fullUrl, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
             }
-
-            searchResponses
-        } catch (_: Exception) {
-            emptyList()
+        } else {
+            newTvSeriesSearchResponse(title, fullUrl, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+            }
         }
     }
 
-    override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
+    /** "Yeni Bölümler" cards point at an episode; they open the series page instead. */
+    private fun episodeCardFromAnchor(a: org.jsoup.nodes.Element): SearchResponse? {
+        val href = a.attr("href").trim()
+        val m = Regex("^/bolum/(.+?)-(\\d+)x(\\d+)$").find(href) ?: return null
+        val slug = m.groupValues[1]
+        val aria = a.attr("aria-label").trim()
 
-    override suspend fun load(url: String): LoadResponse? = loadInternal(url, 0)
+        // aria-label biçimi: "<Dizi>, 4. Sezon 6. Bölüm, dublaj"
+        val parcalar = aria.split(",").map { it.trim() }.filter { it.isNotBlank() }
+        val seriesName = parcalar.firstOrNull { !it.startsWith("Son:") && !it.contains("Sezon") }
+            ?: slug.replace('-', ' ')
 
-    private suspend fun loadInternal(url: String, depth: Int): LoadResponse? {
-        if (depth > 2) return null
-        ensureInit()
-        return try {
-            if (url.contains("/bolum/")) {
-                val seriesUrl = url.replace("/bolum/", "/dizi/").replace(Regex("-\\d+-sezon.*"), "")
-                if (seriesUrl != url) {
-                    return loadInternal(seriesUrl, depth + 1)
-                }
-            }
+        val bolumEtiketi = Regex("\\d+\\.\\s*Sezon\\s*\\d+\\.\\s*Bölüm").find(aria)?.value
+            ?: a.select("span").map { it.text().trim() }
+                .firstOrNull { it.contains("Sezon") && it.contains("Bölüm") }
+            ?: "${m.groupValues[2]}. Sezon ${m.groupValues[3]}. Bölüm"
 
-            val doc = app.get(url, headers = commonHeaders).document
-            val poster = fixUrlNull(doc.selectFirst("meta[property=og:image]")?.attr("content"))
-            val year = doc.selectFirst("div.info-row:contains(Yıl) span.info-value")?.text()?.trim()?.toIntOrNull()
-            val description = doc.selectFirst("p.series-description")?.text()?.trim()
-            val tags = doc.select("div.info-row:contains(Kategoriler) span.info-value.categories a")
-                .map { it.text().trim() }.filter { it.isNotBlank() }
-
-            if (url.contains("/dizi/")) {
-                val title = doc.selectFirst("h1.series-title, h1")?.text()?.trim() ?: return null
-
-                val episodes = doc.select("div.detail-episode-item-wrap").mapNotNull { wrap ->
-                    val anchor = wrap.selectFirst("a.detail-episode-item") ?: return@mapNotNull null
-                    val epHref = fixUrlNull(anchor.attr("href")) ?: return@mapNotNull null
-                    val epName = anchor.selectFirst("div.detail-episode-title")?.text()?.trim() ?: return@mapNotNull null
-
-                    val subtitle = anchor.selectFirst("div.detail-episode-subtitle")?.text()?.trim().orEmpty()
-                    val match = Regex("""(\d+)\.\s*[Ss]ezon\s*(\d+)\.\s*[Bb]ölüm""").find(subtitle)
-                    val epSeason = match?.groupValues?.getOrNull(1)?.toIntOrNull()
-                    val epEpisode = match?.groupValues?.getOrNull(2)?.toIntOrNull()
-
-                    val cleanEpTitle = epName
-                        .replace(Regex("""^\s*\d+\.\s*Bölüm\s*[-–:]*\s*""", RegexOption.IGNORE_CASE), "")
-                        .trim()
-                    val finalName = cleanEpTitle.takeIf { it.isNotBlank() && !it.equals("Bölüm", ignoreCase = true) }
-                    val imgEl = anchor.selectFirst("img")
-                    val epThumb = fixUrlNull(imgEl?.attr("src")?.ifBlank { imgEl.attr("data-src") })
-
-                    newEpisode(epHref) {
-                        name = finalName
-                        episode = epEpisode
-                        season = epSeason
-                        posterUrl = epThumb ?: poster
-                    }
-                }
-
-                newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
-                    this.posterUrl = poster
-                    this.year = year
-                    this.plot = description
-                    this.tags = tags
-                }
-            } else {
-                val title = doc.selectFirst("h1.series-title, h1.movie-title, h1")?.text()?.trim()
-                    ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.substringBefore(" izle")?.trim()
-                    ?: return null
-
-                newMovieLoadResponse(title, url, TvType.Movie, url) {
-                    this.posterUrl = poster
-                    this.year = year
-                    this.plot = description
-                    this.tags = tags
-                }
-            }
-        } catch (_: Exception) {
-            null
+        val title = "$seriesName - $bolumEtiketi"
+        val poster = DpResim.kart(a)
+        return newTvSeriesSearchResponse(title, "$mainUrl/series/$slug", TvType.TvSeries) {
+            this.posterUrl = poster
         }
+    }
+
+    override suspend fun load(url: String): LoadResponse? {
+        ensureDomain()
+        val html = unescape(app.get(url).text)
+        val isMovie = url.contains("/movies/") || url.contains("/film/")
+
+        val title = firstGroup(html, "\"mjTitle\":\"([^\"]+)\"")
+            ?: app.get(url).document.selectFirst("h1")?.text()?.trim()
+            ?: return null
+        val poster = firstGroup(html, "\"mjPoster\":\"([^\"]+)\"")
+        val year = firstGroup(html, "\"mjYear\":\"((?:19|20)\\d{2})")?.toIntOrNull()
+        val plot = firstGroup(html, "\"mjOverview\":\"(.*?)\",\"")
+        val imdb = firstGroup(html, "\"mjImdb\":\"([0-9.]+)")
+        val trailerId = firstGroup(html, "\"trailerRaw\":\"([^\"]+)\"")
+        val tags = groupBlock(html, "\"mjGenres\":\\[(.*?)\\]")
+            .mapNotNull { Regex("\"label\":\"([^\"]+)\"").find(it)?.groupValues?.get(1) }
+        val cast = groupBlock(html, "\"mjCast\":\\[(.*?)\\]")
+            .mapNotNull { Regex("\"label\":\"([^\"]+)\"").find(it)?.groupValues?.get(1) }
+
+        if (isMovie) {
+            val response = newMovieLoadResponse(title, url, TvType.Movie, url) {
+                this.posterUrl = poster
+                this.plot = plot
+                this.year = year
+                this.tags = tags
+                this.score = Score.from10(imdb)
+            }
+            if (cast.isNotEmpty()) response.addActors(cast)
+            if (!trailerId.isNullOrBlank()) {
+                runCatching { response.addTrailer("https://www.youtube.com/watch?v=$trailerId") }
+            }
+            return response
+        }
+
+        val episodes = ArrayList<Episode>()
+        // 1) Klasik RSC sezon blokları
+        Regex(
+            "\"no\":(\\d+),\"label\":\"[^\"]*\",\"href\":\"[^\"]*\",\"episodes\":\\[([^\\]]*)\\]"
+        ).findAll(html).forEach { season ->
+            val seasonNo = season.groupValues[1].toIntOrNull() ?: return@forEach
+            Regex("\"n\":(\\d+),\"title\":\"([^\"]*)\",\"date\":\"[^\"]*\",\"href\":\"([^\"]*)\"")
+                .findAll(season.groupValues[2]).forEach { ep ->
+                    val epNo = ep.groupValues[1].toIntOrNull() ?: return@forEach
+                    val epName = ep.groupValues[2].ifBlank { null }
+                    val epHref = ep.groupValues[3].ifBlank { return@forEach }
+                    episodes.add(newEpisode("$mainUrl$epHref") {
+                        this.name = epName
+                        this.season = seasonNo
+                        this.episode = epNo
+                        this.posterUrl = poster
+                    })
+                }
+        }
+
+        // 2) Yedek: Next.js App Router / yeni tema — bölüm linkleri /sezon-<N>/bolum-<M> veya
+        //    /bolum/<ad>-<N>-bolum biçiminde; sezon/sayfa alt URL'leri bölümlerle birlikte.
+        if (episodes.isEmpty()) {
+            val govde = html.replace("\\\"", "\"")
+            val hrefs = Regex("""href=["'](/[^"']*(?:-sezon-|sezon-\d+/bolum-|/bolum/)[^"']*)["']""")
+                .findAll(govde).map { it.groupValues[1] }.toList()
+            for (h in hrefs.distinct()) {
+                val s = Regex("""(?:-sezon-|sezon-)(\d+)""").find(h)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+                val e = Regex("""(?:-bolum-|bolum-)(\d+)""").find(h)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+                episodes.add(newEpisode("$mainUrl$h") {
+                    this.name = "$e. Bölüm"
+                    this.season = s
+                    this.episode = e
+                    this.posterUrl = poster
+                })
+            }
+        }
+
+        val response = newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+            this.posterUrl = poster
+            this.plot = plot
+            this.year = year
+            this.tags = tags
+            this.score = Score.from10(imdb)
+        }
+        if (cast.isNotEmpty()) response.addActors(cast)
+        if (!trailerId.isNullOrBlank()) {
+            runCatching { response.addTrailer("https://www.youtube.com/watch?v=$trailerId") }
+        }
+        return response
     }
 
     override suspend fun loadLinks(
         data: String,
-        isCasting: Boolean,
+        isCine: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        ensureInit()
-        return try {
-            val getResponse = app.get(data, headers = commonHeaders)
-            val doc = getResponse.document
-
-            val videoContainer = doc.selectFirst("#videoContainer, [data-cfg]")
-            val cfg = videoContainer?.attr("data-cfg")?.trim().orEmpty()
-
-            var embedUrl: String? = null
-
-            // 1. Yeni DiziPal AJAX + AES-CBC Şifre Çözücü
-            if (cfg.isNotEmpty()) {
-                val csrfToken = doc.selectFirst("meta[name=csrf-token]")?.attr("content")?.trim().orEmpty()
-                val postHeaders = mutableMapOf(
-                    "User-Agent" to userAgent,
-                    "Referer" to data,
-                    "Origin" to mainUrl.trimEnd('/'),
-                    "Content-Type" to "application/x-www-form-urlencoded",
-                    "X-Requested-With" to "XMLHttpRequest"
-                )
-                if (csrfToken.isNotEmpty()) {
-                    postHeaders["X-CSRF-TOKEN"] = csrfToken
-                }
-                val sessionCookies = getResponse.cookies
-
-                try {
-                    val ajaxRes = app.post(
-                        "$mainUrl/ajax-player-config",
-                        headers = postHeaders,
-                        data = mapOf("cfg" to cfg),
-                        cookies = sessionCookies,
-                        referer = data
-                    )
-                    val resJson = JSONObject(ajaxRes.text)
-                    if (resJson.optBoolean("success")) {
-                        val enc = resJson.optJSONObject("enc")
-                        if (enc != null) {
-                            val k1 = Base64.decode(enc.getString("k1"), Base64.DEFAULT)
-                            val k2 = Base64.decode(enc.getString("k2"), Base64.DEFAULT)
-                            val iv = Base64.decode(enc.getString("iv"), Base64.DEFAULT)
-                            val ct = Base64.decode(enc.getString("c"), Base64.DEFAULT)
-
-                            val key = ByteArray(minOf(k1.size, k2.size)) { i ->
-                                (k1[i].toInt() xor k2[i].toInt()).toByte()
-                            }
-
-                            val keySpec = SecretKeySpec(key, "AES")
-                            val ivSpec = IvParameterSpec(iv)
-                            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-                            cipher.init(Cipher.DECRYPT_MODE, keySpec, ivSpec)
-                            val decryptedBytes = cipher.doFinal(ct)
-                            embedUrl = String(decryptedBytes, Charsets.UTF_8).trim()
-                        }
-                        if (embedUrl.isNullOrEmpty()) {
-                            embedUrl = resJson.optJSONObject("config")?.optString("v")?.takeIf { it.isNotBlank() }
-                        }
-                    }
-                } catch (_: Exception) { }
+        ensureDomain()
+        val firstRaw = unescape(app.get(data).text)
+        val sources = parseSources(firstRaw)
+        val pages = LinkedHashMap<String, String>()
+        pages[data] = firstRaw
+        sources.forEach { source ->
+            val full = if (source.href.startsWith("http")) source.href else "$mainUrl${source.href}"
+            if (!pages.containsKey(full)) {
+                pages[full] = runCatching { unescape(app.get(full).text) }.getOrNull() ?: return@forEach
             }
-
-            // 2. Eski Format Fallback (Base64 JSON)
-            if (embedUrl.isNullOrEmpty() && cfg.isNotEmpty()) {
-                try {
-                    val paddedToken = cfg + "=".repeat((4 - cfg.length % 4) % 4)
-                    val decodedToken = String(Base64.decode(paddedToken, Base64.DEFAULT))
-                    embedUrl = Regex(""""v"\s*:\s*"([^"]+)"""").find(decodedToken)?.groupValues?.getOrNull(1)?.replace("\\/", "/")
-                } catch (_: Exception) { }
-            }
-
-            if (embedUrl.isNullOrEmpty()) return false
-            val fixedEmbedUrl = fixUrl(embedUrl)
-
-            // 3. Genel CloudStream Çıkarıcıları (Vidmoly, Sibnet vb.)
-            val loaded = loadExtractor(fixedEmbedUrl, data, subtitleCallback, callback)
-            if (loaded) return true
-
-            val embedOrigin = Regex("""^(https?://[^/]+)""").find(fixedEmbedUrl)?.groupValues?.getOrNull(1)
-                ?: mainUrl.trimEnd('/')
-
-            // 4. Imagestoo API Çözücü
-            if (fixedEmbedUrl.contains("imagestoo")) {
-                val videoId = fixedEmbedUrl.trimEnd('/').substringAfterLast("/")
-                val imagestooApiUrl = "https://imagestoo.com/player/index.php?data=$videoId&do=getVideo"
-
-                try {
-                    val apiResponse = app.post(
-                        imagestooApiUrl,
-                        referer = fixedEmbedUrl,
-                        headers = mapOf(
-                            "User-Agent" to userAgent,
-                            "Referer" to fixedEmbedUrl,
-                            "Origin" to embedOrigin,
-                            "X-Requested-With" to "XMLHttpRequest",
-                            "Accept" to "*/*"
-                        )
-                    )
-
-                    val playerToken = apiResponse.cookies["fireplayer_player"]
-                    val sessionCookie = if (!playerToken.isNullOrEmpty()) "fireplayer_player=$playerToken" else ""
-                    val videoSourceRaw = Regex(""""securedLink"\s*:\s*"([^"]+)"""").find(apiResponse.text)?.groupValues?.getOrNull(1)
-
-                    if (videoSourceRaw != null) {
-                        val finalM3u8Url = fixUrl(videoSourceRaw.replace("\\/", "/"))
-                        val linkHeaders = mutableMapOf(
-                            "Referer" to fixedEmbedUrl,
-                            "Origin" to embedOrigin,
-                            "User-Agent" to userAgent
-                        )
-                        if (sessionCookie.isNotEmpty()) {
-                            linkHeaders["Cookie"] = sessionCookie
-                        }
-                        callback(
-                            newExtractorLink(
-                                source = name,
-                                name = "$name (Imagestoo)",
-                                url = finalM3u8Url,
-                                type = ExtractorLinkType.M3U8
-                            ) {
-                                this.referer = fixedEmbedUrl
-                                this.headers = linkHeaders
-                                this.quality = Qualities.Unknown.value
-                            }
-                        )
-                        return true
-                    }
-                } catch (_: Exception) { }
-            }
-
-            // 5. Standart Embed ve M3U8 Ayıklayıcı
-            val embedSource = app.get(fixedEmbedUrl, referer = data, headers = mapOf("User-Agent" to userAgent)).text
-            val m3u8Match = Regex("""sources\s*:\s*\[\s*\{\s*file\s*:\s*["']([^"']+\.m3u8.*?)["']""").find(embedSource)
-                ?: Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(embedSource)
-                ?: Regex("""v\s*:\s*["']([^"']+\.html.*?)["']""").find(embedSource)
-
-            val extractedUrl = m3u8Match?.groupValues?.getOrNull(1) ?: m3u8Match?.value ?: return false
-
-            val finalM3u8Url = if (extractedUrl.endsWith(".m3u8") || extractedUrl.contains(".m3u8")) {
-                extractedUrl
-            } else if (extractedUrl.contains(".html")) {
-                val idMatch = Regex("""embed-([^.]+)\.html""").find(extractedUrl)?.groupValues?.getOrNull(1)
-                if (idMatch != null) {
-                    "https://s7.superadjacentsoddenly.xyz/hls2/01/00008/${idMatch}_,n,h,.urlset/master.m3u8"
-                } else null
-            } else {
-                extractedUrl
-            } ?: return false
-
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "$name (Ana Sunucu)",
-                    url = finalM3u8Url,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = fixedEmbedUrl
-                    this.headers = mapOf(
-                        "Referer" to fixedEmbedUrl,
-                        "Origin" to embedOrigin,
-                        "User-Agent" to userAgent
-                    )
-                    this.quality = Qualities.Unknown.value
-                }
-            )
-
-            // 6. Altyazılar (Tracks)
-            val tracksBlockMatch = Regex("""tracks\s*:\s*\[(.*?)\]""", RegexOption.DOT_MATCHES_ALL).find(embedSource)
-            tracksBlockMatch?.groupValues?.getOrNull(1)?.let { tracksBlock ->
-                Regex("""\{(.*?)\}""", RegexOption.DOT_MATCHES_ALL).findAll(tracksBlock).forEach { itemMatch ->
-                    val itemStr = itemMatch.groupValues[1]
-                    val fileUrl = Regex("""file\s*:\s*["']([^"']+)["']""").find(itemStr)?.groupValues?.getOrNull(1)
-                    val label = Regex("""label\s*:\s*["']([^"']+)["']""").find(itemStr)?.groupValues?.getOrNull(1) ?: "Türkçe"
-                    if (fileUrl != null && (fileUrl.endsWith(".vtt") || fileUrl.endsWith(".srt"))) {
-                        subtitleCallback(
-                            newSubtitleFile(
-                                lang = label,
-                                url = fixUrl(fileUrl)
-                            )
-                        )
-                    }
-                }
-            }
-
-            true
-        } catch (_: Exception) {
-            false
         }
+
+        var found = false
+        val seen = HashSet<String>()
+        pages.forEach { (pageUrl, raw) ->
+            val label = sources.firstOrNull {
+                val full = if (it.href.startsWith("http")) it.href else "$mainUrl${it.href}"
+                full == pageUrl
+            }?.label ?: "DiziPal"
+            val playerUrl = run {
+                val decrypted = decryptPlayer(raw) ?: DpRmk.decryptFromPage(raw) ?: return@forEach
+                normalizePlayer(decrypted)
+            }
+            if (!seen.add(playerUrl)) return@forEach
+
+            // Host-specific decoders ported from the neowatch DiziPal family.
+            val special = when {
+                playerUrl.contains("formationfeed") -> DpJwKaynak()
+                playerUrl.contains("streamcorecdn") -> DpStreamCore()
+                playerUrl.contains("player.html?video=") -> DpVideoPlays()
+                else -> null
+            }
+            if (special != null) {
+                runCatching {
+                    special.getUrl(playerUrl, "$mainUrl/", subtitleCallback) { link ->
+                        callback(renameLink(link, label))
+                    }
+                }.onSuccess { found = true }
+                return@forEach
+            }
+
+            val iframe = runCatching { app.get(playerUrl, referer = "$mainUrl/").text }.getOrNull()
+                ?: return@forEach
+
+            // New "np" player (sn./four.dplayerXX.site): encrypted-ish gate + HLS masters.
+            if (iframe.contains("NP_CONFIG")) {
+                runCatching {
+                    DpNpPlayer().getUrl(playerUrl, "$mainUrl/", subtitleCallback) { link ->
+                        callback(renameLink(link, label))
+                    }
+                }.onSuccess { found = true }
+                return@forEach
+            }
+
+            val token = Regex("openPlayer\\('([^']+)'").find(iframe)?.groupValues?.get(1)
+
+            // Unknown player layout: try our own ContentX/NP_CONFIG decoder first; if it
+            // emits nothing, fall through to the extractor registry instead of giving up.
+            if (token == null) {
+                var emitted = false
+                runCatching {
+                    DpContentX().getUrl(playerUrl, "$mainUrl/", subtitleCallback) { link ->
+                        emitted = true
+                        callback(renameLink(link, label))
+                    }
+                }
+                if (emitted) {
+                    found = true
+                    return@forEach
+                }
+                runCatching { loadExtractor(playerUrl, "$mainUrl/", subtitleCallback, callback) }
+                    .onSuccess { if (it) found = true }
+                return@forEach
+            }
+
+            val host = playerUrl.substringAfter("://").substringBefore("/")
+            val source2 = "https://$host/source2.php?v=$token"
+
+            runCatching {
+                var emitted = false
+                DpContentX().getUrl(source2, "$mainUrl/", subtitleCallback) { link ->
+                    emitted = true
+                    callback(renameLink(link, label))
+                }
+                if (emitted) found = true
+            }
+        }
+        return found
+    }
+
+    private fun renameLink(link: ExtractorLink, newName: String): ExtractorLink = ExtractorLink(
+        source = newName,
+        name = newName,
+        url = link.url,
+        referer = link.referer,
+        quality = link.quality,
+        headers = link.headers,
+        extractorData = link.extractorData,
+        type = link.type
+    )
+
+    // ── player payload ────────────────────────────────────────────────────
+
+    private data class DpSource(val label: String, val href: String)
+
+    /**
+     * player.sources → (etiket, href). Anahtar sırasına ve bitişikliğe bağlı değil:
+     * "player":{ içindeki "sources" dizisi parantez eşleştirmeyle alınır, her üye
+     * kendi içinde label/href aranır. (neowatch Rsc.kaynaklar portu)
+     */
+    private fun parseSources(raw: String): List<DpSource> {
+        val playerPos = raw.indexOf("\"player\":{").takeIf { it >= 0 } ?: return emptyList()
+        val arrPos = raw.indexOf("\"sources\":", playerPos)
+        if (arrPos < 0) return emptyList()
+        val arr = jsonBlock(raw, arrPos + "\"sources\":".length) ?: return emptyList()
+        return Regex("\\{[^{}]*\\}").findAll(arr).mapNotNull { m ->
+            val href = Regex("\"href\":\"([^\"]+)\"").find(m.value)?.groupValues?.get(1) ?: return@mapNotNull null
+            val label = Regex("\"label\":\"([^\"]+)\"").find(m.value)?.groupValues?.get(1) ?: return@mapNotNull null
+            DpSource(label, href)
+        }.toList()
+    }
+
+    /**
+     * RSC'deki player.enc {ciphertext,iv,salt} + "k" parolasıyla iframe adresini çözer.
+     * Anahtar sırasına/bitişikliğe bağlı değil: enc nesnesi parantez eşleştirmeyle alınır,
+     * "k" enc konumundan sonraki ilk eşleşmeden okunur; "k" yoksa ya da çözüm başarısızsa
+     * site paketindeki sabit parola (DpRmk.PAROLA) denenir. (neowatch oynaticiCoz portu)
+     */
+    private fun decryptPlayer(raw: String): String? {
+        val playerPos = raw.indexOf("\"player\":{").takeIf { it >= 0 } ?: return null
+        val encPos = raw.indexOf("\"enc\":", playerPos).takeIf { it >= 0 } ?: return null
+        val encObj = jsonBlock(raw, encPos + "\"enc\":".length) ?: return null
+
+        Regex("\"k\":\"([^\"]+)\"").find(raw, encPos)?.groupValues?.get(1)?.let { parola ->
+            runCatching {
+                val ciphertext = Regex("\"ciphertext\":\"([^\"]+)\"").find(encObj)?.groupValues?.get(1) ?: return@runCatching null
+                val iv = Regex("\"iv\":\"([^\"]+)\"").find(encObj)?.groupValues?.get(1) ?: return@runCatching null
+                val salt = Regex("\"salt\":\"([^\"]+)\"").find(encObj)?.groupValues?.get(1) ?: return@runCatching null
+                val key = pbkdf2Sha512(parola.toByteArray(Charsets.UTF_8), hexToBytes(salt), 999, 32)
+                val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(hexToBytes(iv)))
+                String(cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP)), Charsets.UTF_8).trim()
+            }.getOrNull()?.let { return it }
+        }
+        // Sabit parola yedeği: DpRmk.decrypt enc nesnesini PAROLA ile çözer.
+        return DpRmk.decrypt(encObj)?.trim()
+    }
+
+    /** [bas] konumundan itibaren ilk {…} ya da […] bloğunu dize kaçışlarına dikkat ederek döndürür. */
+    private fun jsonBlock(s: String, from: Int): String? {
+        var i = from
+        while (i < s.length && s[i] != '{' && s[i] != '[') {
+            if (!s[i].isWhitespace()) return null
+            i++
+        }
+        if (i >= s.length) return null
+        val opener = s[i]
+        val closer = if (opener == '{') '}' else ']'
+        var depth = 0
+        while (i < s.length) {
+            when (val c = s[i]) {
+                '"' -> { i = skipString(s, i + 1); continue }
+                opener -> depth++
+                closer -> {
+                    depth--
+                    if (depth == 0) return s.substring(from, i + 1)
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    /** [bas] konumundaki açılış tırnağından kapanış tırnağına kadar atlar; kapanış sonrası konumu döndürür. */
+    private fun skipString(s: String, from: Int): Int {
+        var i = from
+        while (i < s.length) {
+            when (s[i]) {
+                '\\' -> i++
+                '"' -> return i + 1
+            }
+            i++
+        }
+        return i
+    }
+
+    /** PBKDF2-HMAC-SHA512 done by hand: the platform SecretKeyFactory variant needs API 26. */
+    private fun pbkdf2Sha512(password: ByteArray, salt: ByteArray, iterations: Int, dkLen: Int): ByteArray {
+        val mac = Mac.getInstance("HmacSHA512")
+        mac.init(SecretKeySpec(password, "HmacSHA512"))
+        val out = ByteArray(dkLen)
+        var offset = 0
+        var blockIndex = 1
+        while (offset < dkLen) {
+            mac.update(salt)
+            mac.update(
+                byteArrayOf(
+                    (blockIndex ushr 24).toByte(),
+                    (blockIndex ushr 16).toByte(),
+                    (blockIndex ushr 8).toByte(),
+                    blockIndex.toByte()
+                )
+            )
+            var u = mac.doFinal()
+            val t = u.copyOf()
+            repeat(iterations - 1) {
+                u = mac.doFinal(u)
+                for (i in t.indices) t[i] = (t[i].toInt() xor u[i].toInt()).toByte()
+            }
+            val len = minOf(t.size, dkLen - offset)
+            System.arraycopy(t, 0, out, offset, len)
+            offset += len
+            blockIndex++
+        }
+        return out
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.trim()
+        val out = ByteArray(clean.length / 2)
+        for (i in out.indices) {
+            out[i] = ((Character.digit(clean[i * 2], 16) shl 4) or Character.digit(clean[i * 2 + 1], 16)).toByte()
+        }
+        return out
+    }
+
+    private fun normalizePlayer(url: String): String {
+        val out = url.trim()
+        return when {
+            out.startsWith("http://") || out.startsWith("https://") -> out
+            out.startsWith("//") -> "https:$out"
+            out.isBlank() -> out
+            // Şemasız gelen oynatıcı adresleri (sn.dplayer*.site/...) app.get'te patlıyordu.
+            else -> "https://$out"
+        }
+    }
+
+    // ── tiny parsing helpers ──────────────────────────────────────────────
+
+    private fun unescape(html: String): String =
+        html.replace("\\\"", "\"").replace("\\\\/", "/")
+
+    private fun firstGroup(text: String, pattern: String): String? =
+        Regex(pattern, RegexOption.DOT_MATCHES_ALL).find(text)?.groupValues?.get(1)?.trim()
+
+    private fun groupBlock(text: String, pattern: String): List<String> {
+        val block = Regex(pattern, RegexOption.DOT_MATCHES_ALL).find(text)?.groupValues?.get(1)
+            ?: return emptyList()
+        return listOf(block)
     }
 }
