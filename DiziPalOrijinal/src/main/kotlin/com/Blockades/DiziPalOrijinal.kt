@@ -1,4 +1,4 @@
-package com.panates
+package com.Blockades
 
 import android.util.Base64
 import com.lagradost.cloudstream3.*
