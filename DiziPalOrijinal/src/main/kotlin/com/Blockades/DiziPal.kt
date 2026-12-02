@@ -36,7 +36,9 @@ class DiziPal : MainAPI() {
     private val domainCandidates = listOf(
         "https://dizipal1607.com", "https://dizipal1606.com", "https://dizipal1605.com",
         "https://dizipal1604.com", "https://dizipal1603.com", "https://dizipal1602.com",
-        "https://dizipal1601.com", "https://dizipal1600
+        "https://dizipal1601.com", "https://dizipal1600.com", "https://dizipal1599.com",
+        "https://dizipal1598.com", "https://dizipal1597.com", "https://dizipal1596.com"
+    )
 
     override var mainUrl = domainCandidates.first()
     override var name = "DiziPalOrijinal"
