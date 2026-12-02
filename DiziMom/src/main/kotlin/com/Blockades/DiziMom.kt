@@ -1,291 +1,315 @@
-package com.Blockades
 
-import android.util.Log
-import java.net.URLEncoder
-import org.jsoup.Jsoup
+package com.Blockades
+import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
+import com.lagradost.cloudstream3.utils.*
+import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.utils.*
-import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 
-class DiziMom : BaseTurkishProvider() {
-    override val siteKey = "DiziMom"
-    override var mainUrl              = "https://ddizimom.biz"
-    override var name                 = "DiziMom"
-    override val hasMainPage          = true
-    override var lang                 = "tr"
-    override val hasQuickSearch       = false
-    override val supportedTypes       = setOf(TvType.TvSeries, TvType.Movie, TvType.Anime)
+class Dizimom : MainAPI() {
+    override var mainUrl = "https://ddizimom.icu"
+    override var name = "DiziMom"
+    override val hasMainPage = true
+    override var lang = "tr"
+    override val hasQuickSearch = false
+    override val supportedTypes = setOf(
+        TvType.TvSeries,
+        TvType.Movie,
+        TvType.Anime
+    )
 
     override val mainPage = mainPageOf(
-        "${mainUrl}/diziler"                 to "Diziler",
-        "${mainUrl}/filmler"                 to "Filmler",
-        "${mainUrl}/animes"                  to "Animeler",
-        "${mainUrl}/platform/netflix"        to "Netflix",
-        "${mainUrl}/platform/disney"         to "Disney+",
-        "${mainUrl}/platform/amazon-prime"   to "Amazon Prime",
-        "${mainUrl}/platform/hbo-max"        to "HBO Max",
-        "${mainUrl}/platform/apple-tv"       to "Apple TV+",
-        "${mainUrl}/tur/aksiyon"             to "Aksiyon",
-        "${mainUrl}/tur/komedi"              to "Komedi",
-        "${mainUrl}/tur/dram"                to "Dram",
-        "${mainUrl}/tur/suc"                 to "Suç",
-        "${mainUrl}/tur/bilim-kurgu"         to "Bilim Kurgu",
+        "$mainUrl/diziler"               to "Diziler",
+        "$mainUrl/filmler"               to "Filmler",
+        "$mainUrl/animes"                to "Animeler",
+        "$mainUrl/platform/netflix"      to "Netflix",
+        "$mainUrl/platform/disney"       to "Disney+",
+        "$mainUrl/platform/amazon-prime" to "Amazon Prime",
+        "$mainUrl/platform/hbo-max"      to "HBO Max",
+        "$mainUrl/platform/exxen"        to "Exxen",
+        "$mainUrl/platform/blutv"        to "BluTV",
+        "$mainUrl/platform/gain"         to "GAIN"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        ensureLiveDomain()
-        val document = getDoc("${rewriteToLiveDomain(request.data)}?page=${page}", referer = "${mainUrl}/")
-        val home     = document.select("a.group.block").mapNotNull { it.toSearchResult() }.distinctBy { it.url }
+        val separator = if (request.data.contains("?")) "&" else "?"
+        val targetUrl = if (page <= 1) request.data else "${request.data}${separator}page=$page"
+        val document = app.get(targetUrl).document
+        val items = parseCatalogCards(document)
+        val hasNext = document.selectFirst("a[href*='page=${page + 1}'], a[rel=next]") != null
+        return newHomePageResponse(request.name, items, hasNext = hasNext)
+    }
 
-        return newHomePageResponse(request.name, home, home.isNotEmpty())
+    private fun parseCatalogCards(document: Document): List<SearchResponse> {
+        val seen = LinkedHashSet<String>()
+        val results = mutableListOf<SearchResponse>()
+
+        document.select("a.group.block[href]").forEach { card ->
+            val item = card.toSearchResult() ?: return@forEach
+            if (seen.add(item.url)) {
+                results.add(item)
+            }
+        }
+        return results
     }
 
     private fun Element.toSearchResult(): SearchResponse? {
-        val href      = fixUrlNull(this.attr("href")) ?: return null
-        val tur       = Regex("""^https?://[^/]+/(dizi|film|anime)/[^/?#]+/?$""").find(href)?.groupValues?.get(1) ?: return null
-        val title     = this.selectFirst("h3")?.text()?.trim()?.takeIf { it.isNotBlank() }
-            ?: this.selectFirst("img")?.attr("alt")?.substringBefore(" izle")?.substringBefore(" Dizi")?.trim()
-            ?: return null
-        val posterUrl = fixUrlNull(this.selectFirst("img")?.let { it.attr("data-src").ifBlank { it.attr("src") } })
+        val rawHref = attr("href").trim()
+        if (rawHref.isBlank()) return null
 
-        return when (tur) {
-            "film"  -> newMovieSearchResponse(title, href, TvType.Movie) { this.posterUrl = posterUrl }
-            "anime" -> newAnimeSearchResponse(title, href, TvType.Anime) { this.posterUrl = posterUrl }
-            else    -> newTvSeriesSearchResponse(title, href, TvType.TvSeries) { this.posterUrl = posterUrl }
+        val cleanHref = rawHref
+            .replace(Regex("""/(dizi|anime)/([^/?#]+)/sezon-\d+/bolum-\d+.*"""), "/$1/$2")
+            .replace(Regex("""/film/([^/?#]+)/izle.*"""), "/film/$1")
+
+        val url = fixUrlNull(cleanHref) ?: return null
+        if (!url.contains("/dizi/") && !url.contains("/film/") && !url.contains("/anime/")) return null
+
+        val title = (selectFirst("h3")?.text()
+            ?: selectFirst("img")?.attr("alt")?.replace(Regex("""\s*(Dizi|Film|Anime)\s*izle.*""", RegexOption.IGNORE_CASE), "")
+            )?.trim().orEmpty()
+        if (title.isBlank()) return null
+
+        val posterUrl = fixUrlNull(selectFirst("img")?.attr("src"))
+        val year = selectFirst("p")?.text()?.trim()?.toIntOrNull()
+
+        return when {
+            url.contains("/film/") -> newMovieSearchResponse(title, url, TvType.Movie) {
+                this.posterUrl = posterUrl
+                this.year = year
+            }
+            url.contains("/anime/") -> newAnimeSearchResponse(title, url, TvType.Anime) {
+                this.posterUrl = posterUrl
+                this.year = year
+            }
+            else -> newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
+                this.posterUrl = posterUrl
+                this.year = year
+            }
         }
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        ensureLiveDomain()
-        val sorgu    = URLEncoder.encode(query, "UTF-8")
-        val document = getDoc("${mainUrl}/ara?q=${sorgu}", referer = "${mainUrl}/")
-
-        return document.select("a.group.block").mapNotNull { it.toSearchResult() }.distinctBy { it.url }
+        val encoded = java.net.URLEncoder.encode(query.trim(), "UTF-8")
+        val document = app.get("$mainUrl/ara?q=$encoded").document
+        return parseCatalogCards(document)
     }
-
-    override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
-
-    // ld+json @graph içinden istenen türdeki nesnenin ham metnini döndürür
-    private fun Document.ldNesne(tip: String): String? {
-        return this.select("script[type=application/ld+json]").map { it.data() }
-            .firstOrNull { Regex(""""@type"\s*:\s*"$tip"""").containsMatchIn(it) }
-    }
-
-    private fun ldAlan(ld: String?, alan: String): String? =
-        ld?.let { Regex(""""$alan"\s*:\s*"((?:[^"\\]|\\.)*)"""").find(it)?.groupValues?.get(1)?.replace("\\/", "/")?.replace("\\\"", "\"") }
 
     override suspend fun load(url: String): LoadResponse? {
-        ensureLiveDomain()
-        return loadResolved(rewriteToLiveDomain(url))
-    }
+        val cleanUrl = url
+            .replace(Regex("""/(dizi|anime)/([^/?#]+)/sezon-\d+/bolum-\d+.*"""), "/$1/$2")
+            .replace(Regex("""/film/([^/?#]+)/izle.*"""), "/film/$1")
+            .substringBefore("?")
+            .substringBefore("#")
 
-    private suspend fun loadResolved(url: String): LoadResponse? {
-        val document = getDoc(url, referer = "${mainUrl}/")
-        val temiz    = url.substringBefore("?").substringBefore("#").trimEnd('/')
-        val filmMi   = temiz.contains("/film/")
-        val animeMi  = temiz.contains("/anime/")
+        val document = app.get(cleanUrl).document
 
-        val ld          = document.ldNesne(if (filmMi) "Movie" else "TVSeries")
-        val title       = document.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() } ?: ldAlan(ld, "name") ?: return null
-        val poster      = fixUrlNull(ldAlan(ld, "image")) ?: fixUrlNull(document.selectFirst("meta[property=og:image]")?.attr("content"))
-        val description = ldAlan(ld, "description") ?: document.selectFirst("meta[name=description]")?.attr("content")?.trim()
-        val year        = (ldAlan(ld, "startDate") ?: ldAlan(ld, "datePublished") ?: ldAlan(ld, "dateCreated"))?.take(4)?.toIntOrNull()
-        val rating      = ld?.let { Regex(""""ratingValue"\s*:\s*"?([\d.]+)""").find(it)?.groupValues?.get(1) }
-        val tags        = ld?.let { l ->
-            Regex(""""genre"\s*:\s*\[([^\]]*)]""").find(l)?.groupValues?.get(1)?.let { g -> Regex(""""([^"]+)"""").findAll(g).map { it.groupValues[1] }.toList() }
-                ?: ldAlan(l, "genre")?.let { listOf(it) }
-        } ?: emptyList()
-        val actors      = ld?.let { l ->
-            Regex(""""actor"\s*:\s*\[(.*?)]""", RegexOption.DOT_MATCHES_ALL).find(l)?.groupValues?.get(1)?.let { a ->
-                Regex(""""name"\s*:\s*"([^"]+)"""").findAll(a).map { Actor(it.groupValues[1]) }.toList()
-            }
-        } ?: emptyList()
-        val recommendations = document.select("a.group.block").mapNotNull { it.toSearchResult() }
-            .filter { it.url.trimEnd('/') != temiz }.distinctBy { it.url }
+        val title = document.selectFirst("h1")?.text()?.trim()
+            ?: document.selectFirst("meta[property=og:title]")?.attr("content")?.substringBefore(" izle")?.trim()
+            ?: return null
 
-        if (filmMi) {
-            return newMovieLoadResponse(title, temiz, TvType.Movie, temiz) {
-                this.posterUrl       = poster
-                this.year            = year
-                this.plot            = description
-                this.tags            = tags
-                this.score           = Score.from10(rating)
-                this.recommendations = recommendations
-                addActors(actors)
-            }
-        }
+        val poster = fixUrlNull(
+            document.selectFirst("img[src*='/posters/']")?.attr("src")
+                ?: document.selectFirst("meta[property=og:image]")?.attr("content")
+        )
+        val backgroundPoster = fixUrlNull(
+            document.selectFirst("img[src*='/backdrops/']")?.attr("src")
+                ?: poster
+        )
 
-        // ? Sezonlar "?sezon=N#bolumler" bağlantılarıyla ayrı sayfalarda listeleniyor
-        val sezonlar = document.select("a[href*='sezon=']").mapNotNull { a ->
-            Regex("""sezon=(\d+)""").find(a.attr("href"))?.groupValues?.get(1)?.toIntOrNull()
-        }.distinct().sorted()
+        val ldJsonScripts = document.select("script[type=application/ld+json]").map { it.data() }
+        val fullLdJson = ldJsonScripts.joinToString("\n")
 
-        val sayfalar = mutableListOf(document)
-        for (s in sezonlar) {
-            if (s == 1 && sezonlar.size == 1) break
-            if (document.select("a[href*='/sezon-$s/bolum-']").isNotEmpty()) continue
-            runCatching { getDoc("$temiz?sezon=$s", referer = temiz) }.getOrNull()?.let { sayfalar.add(it) }
-        }
+        val description = Regex(""""description"\s*:\s*"((?:\\.|[^"\\])*)"""")
+            .find(fullLdJson)?.groupValues?.getOrNull(1)
+            ?.replace("\\\"", "\"")
+            ?.replace("\\n", "\n")
+            ?.replace("\\r", "")
+            ?: document.selectFirst("meta[name=description]")?.attr("content")?.trim()
 
-        val episodes = sayfalar.flatMap { doc ->
-            doc.select("a[href*='/sezon-'][href*='/bolum-']").mapNotNull { a ->
-                val epHref = fixUrlNull(a.attr("href"))?.substringBefore("?")?.substringBefore("#") ?: return@mapNotNull null
-                if (!epHref.startsWith(temiz)) return@mapNotNull null
-                val m      = Regex("""/sezon-(\d+)/bolum-(\d+)""").find(epHref) ?: return@mapNotNull null
-                val ad     = a.selectFirst("p.truncate, p.mt-2")?.text()?.trim()?.takeIf { it.isNotBlank() }
+        val year = Regex(""""(?:startDate|datePublished)"\s*:\s*"(\d{4})""")
+            .find(fullLdJson)?.groupValues?.getOrNull(1)?.toIntOrNull()
 
-                newEpisode(epHref) {
-                    this.name    = ad
-                    this.season  = m.groupValues[1].toIntOrNull()
-                    this.episode = m.groupValues[2].toIntOrNull()
-                    this.posterUrl = fixUrlNull(a.selectFirst("img")?.attr("src"))
+        val tags = Regex(""""genre"\s*:\s*\[([^\]]*)]""")
+            .find(fullLdJson)?.groupValues?.getOrNull(1)
+            ?.let { raw -> Regex(""""([^"]+)"""").findAll(raw).map { it.groupValues[1] }.toList() }
+            .orEmpty()
+            .ifEmpty {
+                document.select("a.rounded-badge[href*='/tur/']").mapNotNull {
+                    it.text().trim().takeIf { t -> t.isNotBlank() }
                 }
             }
-        }.distinctBy { it.data }.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
+            .distinct()
 
-        return newTvSeriesLoadResponse(title, temiz, if (animeMi) TvType.Anime else TvType.TvSeries, episodes) {
-            this.posterUrl       = poster
-            this.year            = year
-            this.plot            = description
-            this.tags            = tags
-            this.score           = Score.from10(rating)
+        val actorNames = Regex(""""@type"\s*:\s*"Person"\s*,\s*"name"\s*:\s*"([^"]+)"""")
+            .findAll(fullLdJson)
+            .map { Actor(it.groupValues[1]) }
+            .distinctBy { it.name }
+            .toList()
+
+        val trailerUrl = Regex(""""embedUrl"\s*:\s*"(https://www\.youtube\.com/embed/[^"]+)"""")
+            .find(fullLdJson)?.groupValues?.getOrNull(1)
+
+        val recommendations = parseCatalogCards(document).filter { it.url != cleanUrl }
+
+        if (cleanUrl.contains("/film/")) {
+            val watchUrl = "$cleanUrl/izle"
+            return newMovieLoadResponse(title, cleanUrl, TvType.Movie, watchUrl) {
+                this.posterUrl = poster
+                this.backgroundPosterUrl = backgroundPoster
+                this.plot = description
+                this.year = year
+                this.tags = tags
+                this.recommendations = recommendations
+                if (actorNames.isNotEmpty()) addActors(actorNames)
+                addTrailer(trailerUrl)
+            }
+        }
+
+        val seasonNums = document.select("a[href*='?sezon=']")
+            .mapNotNull { link ->
+                Regex("""[?&]sezon=(\d+)""").find(link.attr("href"))?.groupValues?.getOrNull(1)?.toIntOrNull()
+            }
+            .distinct()
+            .sorted()
+            .ifEmpty { listOf(1) }
+
+        val episodes = mutableListOf<Episode>()
+        val seenEpUrls = LinkedHashSet<String>()
+
+        for (sNum in seasonNums) {
+            val seasonDoc = if (sNum == 1) document else app.get("$cleanUrl?sezon=$sNum").document
+            parseSeasonEpisodes(seasonDoc, sNum, seenEpUrls, episodes)
+        }
+
+        val tvType = if (cleanUrl.contains("/anime/")) TvType.Anime else TvType.TvSeries
+
+        return newTvSeriesLoadResponse(title, cleanUrl, tvType, episodes) {
+            this.posterUrl = poster
+            this.backgroundPosterUrl = backgroundPoster
+            this.plot = description
+            this.year = year
+            this.tags = tags
             this.recommendations = recommendations
-            addActors(actors)
+            if (actorNames.isNotEmpty()) addActors(actorNames)
+            addTrailer(trailerUrl)
         }
     }
 
-    override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
-        var emittedContent = false
-        loadContentLinks(data, isCasting, subtitleCallback) { link ->
-            if (!AdPolicy.isAdvertisingUrl(link.url)) {
-                emittedContent = true
-                callback(link)
-            }
-        }
-        return emittedContent
-    }
+    private fun parseSeasonEpisodes(
+        doc: Document,
+        expectedSeason: Int,
+        seenEpUrls: MutableSet<String>,
+        episodes: MutableList<Episode>
+    ) {
+        val epRegex = Regex("""/sezon-(\d+)/bolum-(\d+)""")
+        doc.select("a.group[href*='/sezon-'][href*='/bolum-']").forEach { epEl ->
+            val epUrl = fixUrlNull(epEl.attr("href")) ?: return@forEach
+            val match = epRegex.find(epUrl) ?: return@forEach
+            val sNum = match.groupValues[1].toIntOrNull() ?: expectedSeason
+            val eNum = match.groupValues[2].toIntOrNull() ?: return@forEach
+            if (!seenEpUrls.add(epUrl)) return@forEach
 
-    private suspend fun loadContentLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
-        ensureLiveDomain()
-        var emitted = false
-        loadLinksResolved(rewriteToLiveDomain(data), isCasting, subtitleCallback) { link ->
-            emitted = true
-            callback(link)
-        }
-        return emitted
-    }
+            val epTitle = epEl.selectFirst("p.font-semibold")?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: "$sNum. Sezon $eNum. Bölüm"
+            val thumb = fixUrlNull(epEl.selectFirst("img")?.attr("src"))
 
-    private suspend fun loadLinksResolved(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
-        Log.d("DZM", "data » $data")
-        val metin = app.get(data, referer = "${mainUrl}/").text
-
-        // ? Oynatıcı bir <template> içinde: <div data-pv="SLUG"></div><script src="https://<sunucu>/assets/js/core.js">
-        //   core.js bu div'e  <sunucu>/assets/js/s.php?s=SLUG  adresli iframe kuruyor (Referer doğrulamalı)
-        val sunucular = Regex("""src="((?:https?:)?//[^"]+?)/(?:assets/js/core|e/c)\.js""").findAll(metin)
-            .map { it.groupValues[1].let { s -> if (s.startsWith("//")) "https:$s" else s } }.toList().distinct()
-        val sluglar   = Regex("""data-pv="([^"]+)"""").findAll(metin).map { it.groupValues[1] }.toList().distinct()
-
-        var bulundu = false
-        for (slug in sluglar) {
-            for (sunucu in sunucular.ifEmpty { listOf("https://pilavyerplay.top") }) {
-                val oynatici = "$sunucu/assets/js/s.php?s=$slug"
-                Log.d("DZM", "oynatıcı » $oynatici")
-                if (pilavCoz(oynatici, data, subtitleCallback, callback)) { bulundu = true; break }
-            }
-        }
-
-        // Yedek: sayfada doğrudan iframe varsa
-        Jsoup.parse(metin).select("iframe[src], iframe[data-src]").forEach { f ->
-            val src = f.attr("data-src").ifBlank { f.attr("src") }
-            if (src.isBlank() || src.startsWith("about:")) return@forEach
-            bulundu = true
-            runCatching { loadExtractor(fixUrl(src), "${mainUrl}/", subtitleCallback, callback) }
-        }
-
-        return bulundu
-    }
-
-    private suspend fun pilavCoz(url: String, sayfa: String, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
-        val yanit = runCatching { app.get(url, referer = "${mainUrl}/", headers = mapOf("Sec-Fetch-Dest" to "iframe")) }.getOrNull() ?: return false
-        val metin = yanit.text
-        val base  = Regex("""^(https?://[^/]+)""").find(yanit.url)?.groupValues?.get(1) ?: Regex("""^(https?://[^/]+)""").find(url)!!.groupValues[1]
-        val host  = base.substringAfter("://")
-        var bulundu = false
-
-        // ? Pilavyer oynatıcısı: window.__PLAYER__ = {"stream":"…/api/stream.php?v=…&token=…","subs":[{"label":…,"src":…}], …}
-        //   stream.php doğrudan HLS listesi döndürüyor; CDN erişilemezse "&cdn=0" ile asıl sunucuya düşülüyor.
-        Regex("""window\.__PLAYER__\s*=\s*(\{.*?\});\s*</script>""", RegexOption.DOT_MATCHES_ALL).find(metin)?.groupValues?.get(1)?.let { json ->
-            fun cz(s: String) = s.replace("\\u0026", "&").replace("\\/", "/")
-            Regex(""""sid"\s*:\s*"[^"]*"\s*,\s*"lang"\s*:\s*"([^"]*)"\s*,\s*"label"\s*:\s*"([^"]*)".*?"src"\s*:\s*"([^"]+)"""").findAll(json).forEach { m ->
-                subtitleCallback.invoke(newSubtitleFile(m.groupValues[2].ifBlank { m.groupValues[1] }, cz(m.groupValues[3])))
-            }
-            Regex(""""stream"\s*:\s*"([^"]+)"""").find(json)?.groupValues?.get(1)?.let { s ->
-                val akis = cz(s)
-                bulundu = true
-                callback.invoke(newExtractorLink("Pilavyer", "Pilavyer", akis, ExtractorLinkType.M3U8) {
-                    this.referer = "$base/"
-                    this.headers = mapOf("Origin" to base)
-                    this.quality = Qualities.Unknown.value
-                })
-                callback.invoke(newExtractorLink("Pilavyer", "Pilavyer (Yedek)", if (akis.contains("?")) "$akis&cdn=0" else "$akis?cdn=0", ExtractorLinkType.M3U8) {
-                    this.referer = "$base/"
-                    this.headers = mapOf("Origin" to base)
-                    this.quality = Qualities.Unknown.value
-                })
-            }
-        }
-        if (bulundu) return true
-
-        // Altyazılar
-        Regex("""\{[^{}]*?"?(?:file|src)"?\s*:\s*"([^"]+\.(?:vtt|srt)[^"]*)"[^{}]*?"?(?:label|lang)"?\s*:\s*"([^"]*)"""").findAll(metin).forEach { m ->
-            subtitleCallback.invoke(newSubtitleFile(m.groupValues[2].ifBlank { "Türkçe" }, tamAdres(m.groupValues[1].replace("\\/", "/"), base)))
-        }
-
-        // Doğrudan video kaynakları (m3u8 / mp4)
-        Regex("""["'](https?:\\?/\\?/[^"'\s]+?\.(?:m3u8|mp4)[^"'\s]*)["']""").findAll(metin).map { it.groupValues[1].replace("\\/", "/") }.distinct().forEach { video ->
-            bulundu = true
-            callback.invoke(
-                newExtractorLink(host, host, video, if (video.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO) {
-                    this.referer = "$base/"
-                    this.quality = Qualities.Unknown.value
+            episodes.add(
+                newEpisode(epUrl) {
+                    this.name = epTitle
+                    this.season = sNum
+                    this.episode = eNum
+                    this.posterUrl = thumb
                 }
             )
         }
-        // Göreli m3u8 (ör. "/hls/xyz/master.m3u8")
-        if (!bulundu) {
-            Regex("""["'](/[^"'\s]+?\.m3u8[^"'\s]*)["']""").findAll(metin).map { it.groupValues[1] }.distinct().forEach { video ->
-                bulundu = true
-                callback.invoke(newExtractorLink(host, host, "$base$video", ExtractorLinkType.M3U8) {
-                    this.referer = "$base/"
-                    this.quality = Qualities.Unknown.value
-                })
-            }
-        }
-
-        // İç içe iframe / FirePlayer
-        Jsoup.parse(metin, base).select("iframe[src]").forEach { f ->
-            val src = f.absUrl("src").ifBlank { f.attr("src") }
-            if (src.isBlank() || src.startsWith("about:")) return@forEach
-            bulundu = true
-            runCatching {
-                if (FirePlayer.isFirePlayer(src)) FirePlayer().getUrl(src, "$base/", subtitleCallback, callback)
-                else loadExtractor(src, "$base/", subtitleCallback, callback)
-            }
-        }
-
-        if (!bulundu && FirePlayer.isFirePlayer(yanit.url)) {
-            FirePlayer().getUrl(yanit.url, "${mainUrl}/", subtitleCallback, callback)
-            bulundu = true
-        }
-
-        return bulundu
     }
 
-    private fun tamAdres(adres: String, base: String): String = when {
-        adres.startsWith("//") -> "https:$adres"
-        adres.startsWith("/")  -> "$base$adres"
-        else                   -> adres
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val pageHtml = app.get(data).text
+        var foundAny = false
+
+        val pvSlugs = Regex("""data-pv=["']([^"']+)["']""")
+            .findAll(pageHtml)
+            .map { it.groupValues[1].trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .toList()
+
+        val coreHost = Regex("""https?://[^/"']+/assets/js/core\.js""")
+            .find(pageHtml)?.value?.substringBefore("/assets/js/core.js")
+            ?: "https://pilavyerplay.top"
+
+        for (slug in pvSlugs) {
+            try {
+                val playerUrl = "$coreHost/assets/js/s.php?s=${java.net.URLEncoder.encode(slug, "UTF-8")}"
+                val playerHtml = app.get(
+                    playerUrl,
+                    referer = "$mainUrl/",
+                    headers = mapOf("Origin" to mainUrl)
+                ).text
+
+                val playerJsonStr = Regex("""window\.__PLAYER__\s*=\s*(\{.*?\});""", RegexOption.DOT_MATCHES_ALL)
+                    .find(playerHtml)?.groupValues?.getOrNull(1)
+
+                if (!playerJsonStr.isNullOrBlank()) {
+                    val config = runCatching { JSONObject(playerJsonStr) }.getOrNull()
+                    val streamUrl = config?.optString("stream")?.takeIf { it.isNotBlank() }
+                    if (!streamUrl.isNullOrBlank()) {
+                        val subsArr = config.optJSONArray("subs")
+                        if (subsArr != null) {
+                            for (i in 0 until subsArr.length()) {
+                                val sub = subsArr.optJSONObject(i) ?: continue
+                                val subUrl = sub.optString("src").takeIf { it.isNotBlank() } ?: continue
+                                val label = sub.optString("label").takeIf { it.isNotBlank() }
+                                    ?: sub.optString("lang").takeIf { it.isNotBlank() }
+                                    ?: "Türkçe"
+                                subtitleCallback.invoke(SubtitleFile(label, subUrl))
+                            }
+                        }
+
+                        callback.invoke(
+                            newExtractorLink(
+                                source = "$name (Pilavyer)",
+                                name = "$name (Pilavyer)",
+                                url = streamUrl,
+                                type = ExtractorLinkType.M3U8
+                            ) {
+                                this.referer = "$coreHost/"
+                                this.headers = mapOf(
+                                    "Referer" to "$coreHost/",
+                                    "Origin" to coreHost
+                                )
+                                this.quality = Qualities.P720.value
+                            }
+                        )
+                        foundAny = true
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .findAll(pageHtml)
+            .map { it.groupValues[1] }
+            .filter { !it.contains("youtube.com") && !it.contains("googletagmanager") }
+            .forEach { rawIframe ->
+                val iframeUrl = fixUrlNull(rawIframe) ?: return@forEach
+                try {
+                    if (loadExtractor(iframeUrl, "$mainUrl/", subtitleCallback, callback)) {
+                        foundAny = true
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+        return foundAny
     }
 }
