@@ -9,7 +9,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 class Dizimom : MainAPI() {
-    override var mainUrl = "https://ddizimom.icu"
+    override var mainUrl = "https://ddizimom.biz"
     override var name = "DiziMom"
     override val hasMainPage = true
     override var lang = "tr"
