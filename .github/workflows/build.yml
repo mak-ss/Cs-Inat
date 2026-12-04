@@ -7,15 +7,10 @@ concurrency:
   group: "build"
   cancel-in-progress: true
 
+# 🔧 Sadece workflow_dispatch: DomainKontrol zaten tetikliyor.
+# 🔧 push ile tetiklemek PAT_TOKEN kullanıldığında çift build'e yol açıyordu.
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-      - master
-    paths-ignore:
-      - '**.md'
-      - '.github/**'
 
 jobs:
   build:
@@ -47,9 +42,7 @@ jobs:
       - name: Prepare build files
         run: |
           mkdir -p output
-          # .cs3 dosyalarını topla
           find . -type f -name "*.cs3" -not -path "./output/*" -exec cp {} output/ \;
-          # plugins.json'u kopyala (build/ veya kök dizinden)
           if [ -f build/plugins.json ]; then
             cp build/plugins.json output/
           elif [ -f plugins.json ]; then
@@ -68,9 +61,12 @@ jobs:
           fi
           echo "Toplam .cs3 sayısı: $(ls output/*.cs3 | wc -l)"
 
+      # 🔧 PAT_TOKEN yoksa GITHUB_TOKEN fallback'i env seviyesinde yapılamaz,
+      # 🔧 bu yüzden script içinde karar veriyoruz (mevcut kod zaten doğruydu).
       - name: Push to builds branch
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           cd output
@@ -89,10 +85,11 @@ jobs:
 
           git commit -m "Build $GITHUB_SHA"
 
-          # PAT_TOKEN yoksa GITHUB_TOKEN'a düş
-          if [ -z "${GH_TOKEN}" ]; then
+          if [ -n "${PAT_TOKEN}" ]; then
+            TOKEN="${PAT_TOKEN}"
+          else
             echo "::warning::PAT_TOKEN tanımlı değil, GITHUB_TOKEN kullanılıyor."
-            GH_TOKEN="${{ secrets.GITHUB_TOKEN }}"
+            TOKEN="${GITHUB_TOKEN}"
           fi
 
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}" builds --force
+          git push "https://x-access-token:${TOKEN}@github.com/${REPO}" builds --force
