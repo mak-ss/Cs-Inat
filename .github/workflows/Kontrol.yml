@@ -74,7 +74,7 @@ jobs:
           echo "Push, tekrar denemelere rağmen başarısız oldu"
           exit 1
 
-      # 🔧 PAT_TOKEN yoksa workflow DURMASIN; sadece uyarı ver
+      # 🔧 PAT_TOKEN yoksa workflow DURMAZ; sadece uyarı verir
       - name: Token Kontrolü
         if: steps.commit.outputs.changed == 'true'
         id: tokencheck
