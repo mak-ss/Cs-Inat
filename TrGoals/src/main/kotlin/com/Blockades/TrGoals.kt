@@ -27,7 +27,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 
 class TrGoals : MainAPI() {
-    override var mainUrl = "https://www.trgoals183.top"
+    override var mainUrl = "https://www.trgoals184.top"
     override var name = "TrGoals"
     override val hasMainPage = true
     override var lang = "tr"
