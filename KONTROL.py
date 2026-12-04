@@ -90,15 +90,21 @@ class MainUrlUpdater:
             return False
 
     def _versiyonu_artir(self, build_gradle_yolu):
+        # 🔧 Desen genişletildi: tırnaklı, yorumlu, tam sayı varyantlarını yakalar
         try:
             with open(build_gradle_yolu, "r+", encoding="utf-8") as file:
                 icerik = file.read()
-                if version_match := re.search(r'(^\s*version\s*=\s*)(\d+)(\s*$)', icerik, flags=re.MULTILINE):
+                version_match = re.search(
+                    r'(^\s*version\s*=\s*["\']?)(\d+)(["\']?\s*(?://.*)?$)',
+                    icerik, flags=re.MULTILINE
+                )
+                if version_match:
                     eski_versiyon = int(version_match[2])
                     yeni_versiyon = eski_versiyon + 1
-                    yeni_icerik = icerik.replace(
-                        f"{version_match[1]}{eski_versiyon}{version_match[3]}",
-                        f"{version_match[1]}{yeni_versiyon}{version_match[3]}"
+                    yeni_icerik = (
+                        icerik[:version_match.start(2)]
+                        + str(yeni_versiyon)
+                        + icerik[version_match.end(2):]
                     )
                     file.seek(0)
                     file.write(yeni_icerik)
@@ -135,6 +141,30 @@ class MainUrlUpdater:
                 logger.warning("[!] mainUrl bulunamadı: %s", kt_dosya_yolu)
         return result
 
+    def _final_url_al(self, mainurl, mainurl_sadece_domain):
+        """
+        🔧 YENİ: Hem tam URL'yi hem domain kökünü dener.
+        Cloudflare/redirect durumlarında daha güvenilir tespit sağlar.
+        """
+        denemeler = []
+        # 1) Tam URL (API endpoint) — gerçek domain değişimi burada görülür
+        denemeler.append(("tam", mainurl))
+        # 2) Domain kökü (fallback)
+        if mainurl_sadece_domain and mainurl_sadece_domain != mainurl:
+            denemeler.append(("domain", mainurl_sadece_domain))
+
+        for etiket, url in denemeler:
+            try:
+                istek = self.oturum.get(url, allow_redirects=True, timeout=15)
+                final = getattr(istek, "url", None) or istek.geturl()
+                logger.info(f"[+] {etiket} istek OK ({istek.status_code}): {url} -> {final}")
+                if final:
+                    return final
+            except Exception:
+                logger.warning(f"[!] {etiket} istek başarısız: {url}")
+
+        return None
+
     def guncelle(self):
         for dosya, mainurl in self.mainurl_listesi.items():
             try:
@@ -155,22 +185,10 @@ class MainUrlUpdater:
                 logger.warning("[!] mainUrl parse edilemedi, atlandı: %s -> %s", dosya, mainurl)
                 continue
 
-            try:
-                istek = self.oturum.get(mainurl_sadece_domain, allow_redirects=True, timeout=15)
-                logger.info(f"[+] Kontrol Edildi   : {mainurl_sadece_domain}")
-            except Exception:
-                logger.exception(f"[!] Kontrol Edilemedi : {mainurl_sadece_domain}")
-                continue
-
-            final_url = getattr(istek, "url", None)
+            # 🔧 Tam URL + domain kökü deneniyor
+            final_url = self._final_url_al(mainurl, mainurl_sadece_domain)
             if not final_url:
-                try:
-                    final_url = istek.geturl()
-                except Exception:
-                    final_url = None
-
-            if not final_url:
-                logger.warning("[!] İstekten final URL alınamadı, atlandı: %s", mainurl_sadece_domain)
+                logger.warning("[!] Final URL alınamadı, atlandı: %s", mainurl)
                 continue
 
             final_url = final_url.rstrip('/')
@@ -181,7 +199,7 @@ class MainUrlUpdater:
                 continue
 
             if mainurl_sadece_domain == yeni_domain:
-                logger.debug("[i] Değişiklik yok: %s", mainurl_sadece_domain)
+                logger.info(f"[i] Değişiklik yok: {mainurl_sadece_domain} == {yeni_domain}")
                 continue
 
             try:
