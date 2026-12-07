@@ -44,7 +44,7 @@ import java.net.URLEncoder
 import java.lang.Math.floorMod
 
 class HDFilmCehennemi : MainAPI() {
-    override var mainUrl = "https://www.hdfilmcehennemi.nl"
+    override var mainUrl = "https://www.hdfilmcehennemi.land"
     override var name = "HDFilmCehennemi"
     override val hasMainPage = true
     override var lang = "tr"
