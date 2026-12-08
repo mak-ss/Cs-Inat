@@ -6,7 +6,7 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 class HDFilmCehennemi : MainAPI() {
-    override var mainUrl = "https://www.hdfilmcehennemi.nl" // Güncel domaini kontrol et
+    override var mainUrl = "https://www.hdfilmcehennemi.nl"
     override var name = "HDFilmCehennemi"
     override var lang = "tr"
     override val hasMainPage = true
@@ -24,7 +24,6 @@ class HDFilmCehennemi : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        // encodeUrl yerine URLEncoder kullanıyoruz
         val encodedQuery = URLEncoder.encode(query, "UTF-8")
         val url = "$mainUrl/?s=$encodedQuery"
         val document = app.get(url).document
@@ -98,12 +97,10 @@ class HDFilmCehennemi : MainAPI() {
 
         var found = false
         for (iframe in iframeUrls) {
-            // CloudStream'in yerleşik extractor'larını dene
             if (loadExtractor(iframe, data, subtitleCallback, callback)) {
                 found = true
             }
         }
-        // Eğer hiçbir extractor çalışmazsa, buraya özel çözümleme eklenebilir
         return found
     }
 }
