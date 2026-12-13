@@ -1,12 +1,14 @@
-package com.Blockades
+package com.personalrepo.dizipal
 
+import android.content.Context
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
-import android.content.Context
 
 @CloudstreamPlugin
-class DiziPalPlugin: Plugin() {
+class DizipalPlugin : Plugin() {
     override fun load(context: Context) {
-        registerMainAPI(DiziPal())
+        BrowserFetcher.init(context)
+        registerMainAPI(Dizipal())
+        registerExtractorAPI(DizipalPlayer())
     }
 }
