@@ -1,213 +1,146 @@
 package com.Blockades
 
-import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.utils.ExtractorLink
-import com.lagradost.cloudstream3.utils.ExtractorLinkType
-import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.*
+import java.util.Calendar
+import java.util.TimeZone
+import kotlin.random.Random
 
-/**
- * Anizium — anime catalog API client.
- *
- * Endpoints (all JSON, no login required):
- * - GET api.anizium.co/page/search?value=..&page=..   (search, paged via not_displayed)
- * - GET api.anizium.co/anime/get?id=..                (details + seasons/episodes)
- * - GET api.anizium.co/anime/source?id=..&plan=standart&season=..&episode=..&server=1|2
- * - GET api.anizium.co/page/home                      (homepage rows in special_list)
- *
- * Auth is a static header (Cf-Control); if it rotates, every call fails and
- * the module needs a new token.
- */
 class Anizium : MainAPI() {
-    override var mainUrl              = "https://anizium.co"
-    override var name                 = "Anizium"
-    override val hasMainPage          = true
-    override var lang                 = "tr"
-    override val hasQuickSearch       = false
-    override val hasChromecastSupport = true
-    override val hasDownloadSupport   = true
-    override val supportedTypes       = setOf(TvType.Anime, TvType.Movie)
+    override var mainUrl = "https://anizium.co"
+    override var name = "Anizium"
+    override val hasMainPage = true
+    override var lang = "tr"
+    override val hasQuickSearch = true
+    override val supportedTypes = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
 
     private val apiUrl = "https://api.anizium.co"
+    private val embedHost = "https://x.anizium.co"
+    private val tokenKey = "hlxjl1c2w281ax473rt1ofgrvhyjvi"
 
-    companion object {
-        private const val CF_CONTROL =
-            "134e1e595b580d51550809065948050306434c065c54530f"
-        private const val USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
-
-        private val apiHeaders = mapOf(
-            "User-Agent"  to USER_AGENT,
-            "Accept"      to "application/json, text/plain, */*",
-            "Cf-Control"  to CF_CONTROL,
-            "Referer"     to "https://anizium.co/",
-            "Origin"      to "https://anizium.co"
-        )
+    private fun getIstanbulDay(): String {
+        val days = arrayOf("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("Europe/Istanbul"))
+        return days[cal.get(Calendar.DAY_OF_WEEK) - 1]
     }
 
-    private val mapper = ObjectMapper()
+    private fun xorEncryptHex(text: String, key: String): String {
+        val sb = StringBuilder(text.length * 2)
+        for (i in text.indices) {
+            val code = text[i].code xor key[i % key.length].code
+            val hex = code.toString(16)
+            if (hex.length < 2) sb.append('0')
+            sb.append(hex)
+        }
+        return sb.toString()
+    }
 
-    // ── Main page ────────────────────────────────────────────────────────
+    private fun generateCfControl(): String {
+        val key = "${tokenKey}_${getIstanbulDay()}"
+        val chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+        val randomKey = (1..6).map { chars[Random.nextInt(chars.length)] }.joinToString("")
+        val payload = "{\"$randomKey\":${System.currentTimeMillis()}}"
+        return xorEncryptHex(payload, key)
+    }
+
+    private fun apiHeaders(): Map<String, String> = mapOf(
+        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Origin" to mainUrl,
+        "Referer" to "$mainUrl/",
+        "Cf-Control" to generateCfControl(),
+        "device" to "browser",
+        "language" to "tr",
+        "site" to "main"
+    )
 
     override val mainPage = mainPageOf(
-        "Popüler"                  to "Popüler",
-        "Öne Çıkanlar"             to "Öne Çıkanlar",
-        "Anizium'da Yeni İçerikler" to "Anizium'da Yeni İçerikler",
-        "Türkçe Dublaj"            to "Türkçe Dublaj"
+        "$apiUrl/page/home#settlement_top" to "Öne Çıkanlar",
+        "$apiUrl/page/home#settlement_middle" to "Popüler Animeler",
+        "$apiUrl/page/home#settlement_lower" to "Yeni Eklenenler",
+        "$apiUrl/page/home#special_list" to "Özel Listeler"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        if (page > 1) return newHomePageResponse(request.name, emptyList())
-        return try {
-            val root = app.get("$apiUrl/page/home", headers = apiHeaders).text
-                .let { mapper.readTree(it) }
-            val items = root.get("special_list")
-                ?.firstOrNull { it.get("name")?.asText() == request.data }
-                ?.get("data")
-                ?.mapNotNull { it.toCard() }
-                ?.distinctBy { it.url }
-                .orEmpty()
-            newHomePageResponse(request.name, items)
-        } catch (_: Exception) {
-            newHomePageResponse(request.name, emptyList())
-        }
-    }
+        val parts = request.data.split("#")
+        val url = parts[0]
+        val section = parts.getOrNull(1) ?: "settlement_top"
 
-    private fun JsonNode.toCard(): SearchResponse? {
-        val id = get("ID")?.asText()?.takeIf { it.isNotBlank() } ?: return null
-        val title = get("name")?.asText()?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        val href = "$mainUrl/anime/$id"
-        val poster = get("poster")?.asText()?.takeIf { it.isNotBlank() && it != "null" }
-        val score = get("imdb_point")?.takeIf { it.isNumber }?.asDouble()
-            ?.let { runCatching { Score.from10(it) }.getOrNull() }
-        val year = get("release_year")?.asText()?.take(4)?.toIntOrNull()
-            ?: epochYear(get("created"))
-        return if (get("type")?.asText().equals("movie", ignoreCase = true)) {
-            newMovieSearchResponse(title, href, TvType.Movie) {
-                this.posterUrl = poster
-                this.year = year
-                this.score = score
-            }
-        } else {
-            newAnimeSearchResponse(title, href, TvType.Anime) {
-                this.posterUrl = poster
-                this.year = year
-                this.score = score
-            }
-        }
-    }
+        val res = app.get(url, headers = apiHeaders()).parsedSafe<HomeResponse>()
+            ?: throw ErrorLoadingException("Anizium API yanıt vermedi")
 
-    // ── Search ───────────────────────────────────────────────────────────
+        val items = when (section) {
+            "settlement_top" -> res.settlementTop
+            "settlement_middle" -> res.settlementMiddle
+            "settlement_lower" -> res.settlementLower
+            "special_list" -> res.specialList
+            else -> res.settlementTop
+        }.orEmpty().mapNotNull { it.toSearchResponse() }
+
+        return newHomePageResponse(request.name, items, hasNext = false)
+    }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val out = mutableListOf<SearchResponse>()
-        var page = 1
-        // not_displayed > 0 means further pages exist (Migurdex logic); cap at 5 pages
-        while (page <= 5) {
-            val root = try {
-                mapper.readTree(
-                    app.get(
-                        "$apiUrl/page/search",
-                        params = mapOf("value" to query, "page" to "$page"),
-                        headers = apiHeaders
-                    ).text
-                )
-            } catch (_: Exception) {
-                break
-            }
-            val pageObj = root.get("page") ?: break
-            pageObj.get("data")?.forEach { item ->
-                item.toCard()?.let { out.add(it) }
-            }
-            val left = pageObj.get("not_displayed")?.asInt(0) ?: 0
-            if (left <= 0) break
-            page++
-        }
-        return out.distinctBy { it.url }
-    }
+        if (query.isBlank()) return emptyList()
+        val res = app.get(
+            "$apiUrl/page/search",
+            params = mapOf("value" to query),
+            headers = apiHeaders()
+        ).parsedSafe<SearchPageResponse>() ?: return emptyList()
 
-    // ── Load ─────────────────────────────────────────────────────────────
+        return res.page?.data.orEmpty().mapNotNull { it.toSearchResponse() }
+    }
 
     override suspend fun load(url: String): LoadResponse {
-        val id = Regex("""/anime/(\d+)""").find(url)?.groupValues?.get(1)
-            ?: throw ErrorLoadingException("Anizium: id yok ($url)")
-        val data = try {
-            mapper.readTree(
-                app.get(
-                    "$apiUrl/anime/get",
-                    params = mapOf("id" to id),
-                    headers = apiHeaders
-                ).text
-            ).get("data") ?: throw ErrorLoadingException("Anizium: boş yanıt")
-        } catch (e: Exception) {
-            throw ErrorLoadingException(e.message)
-        }
+        val id = url.substringAfterLast("/").substringBefore("?")
+        val res = app.get("$apiUrl/anime/get?id=$id", headers = apiHeaders())
+            .parsedSafe<AnimeGetResponse>()
+            ?: throw ErrorLoadingException("Anime detayları yüklenemedi")
 
-        val title = data.get("name")?.asText()?.trim().orEmpty()
-        if (title.isBlank()) throw ErrorLoadingException("Anizium: başlık yok")
-        val poster = data.get("poster")?.asText()?.takeIf { it.isNotBlank() && it != "null" }
-        val plot = data.get("overview")?.asText()?.takeIf { it.isNotBlank() }
-        val year = data.get("release_year")?.asText()?.take(4)?.toIntOrNull()
-        val tags = data.get("genre")?.mapNotNull { g ->
-            (g.get("name") ?: g.get("title"))?.asText()?.trim()?.takeIf { it.isNotBlank() }
-                ?: g.asText()?.trim()?.takeIf { it.isNotBlank() }
-        }
-        val score = data.get("imdb_point")?.takeIf { it.isNumber }?.asDouble()
-            ?.let { runCatching { Score.from10(it) }.getOrNull() }
-        val isMovie = data.get("type")?.asText().equals("movie", ignoreCase = true)
+        val anime = res.data ?: throw ErrorLoadingException("Anime bulunamadı")
+        val title = anime.name ?: "Bilinmeyen Anime"
+        val poster = anime.poster ?: anime.banner
+        val backdrop = anime.detailsBanner ?: anime.banner
+        val isMovie = anime.type == "movie"
 
         val episodes = mutableListOf<Episode>()
-        if (isMovie) {
-            episodes.add(newEpisode(buildEpData(id, 1, 1)) {
-                this.name = "Film"
-                this.season = 1
-                this.episode = 1
-            })
-        } else {
-            data.get("seasons")?.forEach { season ->
-                val sNum = season.get("number")?.asInt(1) ?: 1
-                season.get("episodes")?.forEach { ep ->
-                    val eNum = ep.get("number")?.asInt() ?: return@forEach
-                    val eName = ep.get("name")?.asText()?.trim()?.takeIf { it.isNotBlank() }
-                        ?: "$eNum. Bölüm"
-                    episodes.add(newEpisode(buildEpData(id, sNum, eNum)) {
-                        this.name = eName
-                        this.season = sNum
-                        this.episode = eNum
-                    })
-                }
+        anime.seasons.orEmpty().forEach { season ->
+            val seasonNum = season.number ?: 1
+            season.episodes.orEmpty().forEach { ep ->
+                val epNum = ep.number ?: 1
+                val epData = "$id|$seasonNum|$epNum|${ep.id ?: ""}"
+                episodes.add(
+                    newEpisode(epData) {
+                        this.name = ep.name ?: "Bölüm $epNum"
+                        this.season = seasonNum
+                        this.episode = epNum
+                        this.posterUrl = ep.bannerLink ?: poster
+                        this.description = ep.overview
+                    }
+                )
             }
         }
-        if (episodes.isEmpty()) throw ErrorLoadingException("Anizium: bölüm yok")
 
-        return if (isMovie) {
-            newMovieLoadResponse(title, url, TvType.Movie, episodes) {
+        return if (isMovie && episodes.size <= 1) {
+            val movieData = episodes.firstOrNull()?.data ?: "$id|1|1|"
+            newMovieLoadResponse(title, url, TvType.AnimeMovie, movieData) {
                 this.posterUrl = poster
-                this.plot = plot
-                this.year = year
-                this.tags = tags
-                this.score = score
+                this.backgroundPosterUrl = backdrop
+                this.plot = anime.overview
+                this.year = anime.releaseYear?.toIntOrNull()
+                this.tags = anime.genre?.mapNotNull { it.name }
             }
         } else {
-            newTvSeriesLoadResponse(title, url, TvType.Anime, episodes) {
+            newAnimeLoadResponse(title, url, TvType.Anime) {
                 this.posterUrl = poster
-                this.plot = plot
-                this.year = year
-                this.tags = tags
-                this.score = score
+                this.backgroundPosterUrl = backdrop
+                this.plot = anime.overview
+                this.year = anime.releaseYear?.toIntOrNull()
+                this.tags = anime.genre?.mapNotNull { it.name }
+                addEpisodes(DubStatus.Subbed, episodes)
             }
         }
     }
-
-    private fun buildEpData(id: String, season: Int, episode: Int): String {
-        return org.json.JSONObject(
-            mapOf("id" to id, "season" to season.toString(), "episode" to episode.toString())
-        ).toString()
-    }
-
-    // ── Load links ───────────────────────────────────────────────────────
 
     override suspend fun loadLinks(
         data: String,
@@ -215,97 +148,109 @@ class Anizium : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val ep = try {
-            org.json.JSONObject(data)
-        } catch (_: Exception) {
-            return false
-        }
-        val id = ep.optString("id", null) ?: return false
-        val season = ep.optString("season", "1")
-        val episode = ep.optString("episode", "1")
+        val parts = data.split("|")
+        val animeId = parts.getOrNull(0) ?: return false
+        val season = parts.getOrNull(1) ?: "1"
+        val episode = parts.getOrNull(2) ?: "1"
 
+        val embedUrl = "$embedHost/embed?site=main&lang=tr&id=$animeId&season=$season&episode=$episode"
+        val html = app.get(
+            embedUrl,
+            headers = mapOf(
+                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Referer" to "$mainUrl/"
+            )
+        ).text
+
+        val m3u8Regex = Regex("""https?://[^"'\s<>]+\.m3u8[^"'\s<>]*""")
         var found = false
-        for (server in listOf(1, 2)) {
-            val root = try {
-                mapper.readTree(
-                    app.get(
-                        "$apiUrl/anime/source",
-                        params = mapOf(
-                            "id" to id,
-                            "plan" to "standart",
-                            "season" to season,
-                            "episode" to episode,
-                            "server" to "$server",
-                            // The site now gates /anime/source behind a logged-in
-                            // session ("Oturum mevcut değil" / HTTP 401). Its own
-                            // embed player passes this flag to resolve sources
-                            // without a user session; without it every episode
-                            // returns an empty response => "no links found".
-                            "admin" to "true"
-                        ),
-                        headers = apiHeaders
-                    ).text
-                )
-            } catch (_: Exception) {
-                continue
-            }
-
-            root.get("subtitles")?.forEach { sub ->
-                val subUrl = sub.get("link")?.asText()?.takeIf { it.isNotBlank() } ?: return@forEach
-                val lang = sub.get("group")?.asText()?.takeIf { it.isNotBlank() } ?: "tr"
-                subtitleCallback(SubtitleFile(lang, subUrl))
-            }
-
-            root.get("groups")?.forEach { group ->
-                val groupName = group.get("name")?.asText()?.takeIf { it.isNotBlank() } ?: "Anizium"
-                val isMp4 = group.get("type")?.asText().equals("mp4", ignoreCase = true)
-                group.get("items")?.forEach { item ->
-                    val streamUrl = item.get("link")?.asText()?.takeIf { it.isNotBlank() }
-                        ?: return@forEach
-                    val qNode = item.get("quality")
-                    val qInt = qNode?.let {
-                        if (it.isNumber) it.asInt()
-                        else it.asText().filter { c -> c.isDigit() }.toIntOrNull()
-                    }
-                    val q = if (qInt != null) "${qInt}p" else "Auto"
-                    val quality = when (qInt) {
-                        2160 -> Qualities.P2160
-                        1440 -> Qualities.P1440
-                        1080 -> Qualities.P1080
-                        720 -> Qualities.P720
-                        480 -> Qualities.P480
-                        360 -> Qualities.P360
-                        else -> Qualities.Unknown
-                    }.value
-                    callback(
-                        ExtractorLink(
-                            source = "Anizium",
-                            name = "Anizium $groupName $q (S$server)",
-                            url = streamUrl,
-                            referer = "$mainUrl/",
-                            quality = quality,
-                            headers = mapOf(
-                                "User-Agent" to USER_AGENT,
-                                "Referer" to "$mainUrl/",
-                                "Origin" to mainUrl
-                            ),
-                            type = if (isMp4) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
-                        )
-                    )
-                    found = true
+        m3u8Regex.findAll(html).forEach { match ->
+            found = true
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = "$name HLS",
+                    url = match.value,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "$embedHost/"
+                    this.quality = Qualities.P1080.value
                 }
-            }
+            )
         }
+
         return found
     }
 
-    /** Anizium's `created` is an epoch in milliseconds; taking the first 4 digits gave 1792. */
-    private fun epochYear(node: JsonNode?): Int? {
-        val raw = node?.asText()?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        val millis = raw.toLongOrNull() ?: return raw.take(4).toIntOrNull()
-        val year = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
-            timeInMillis = millis
-        }.get(java.util.Calendar.YEAR)
-        return year.takeIf { it in 1900..2100 }
+    private fun AnimeItem.toSearchResponse(): SearchResponse? {
+        val id = this.id ?: return null
+        val title = this.name ?: return null
+        val itemUrl = "$mainUrl/anime/$id"
+        val type = if (this.type == "movie") TvType.AnimeMovie else TvType.Anime
+        return newAnimeSearchResponse(title, itemUrl, type) {
+            this.posterUrl = this@toSearchResponse.poster ?: this@toSearchResponse.banner
+        }
     }
+
+    data class HomeResponse(
+        @JsonProperty("success") val success: Boolean? = null,
+        @JsonProperty("settlement_top") val settlementTop: List<AnimeItem>? = null,
+        @JsonProperty("settlement_middle") val settlementMiddle: List<AnimeItem>? = null,
+        @JsonProperty("settlement_lower") val settlementLower: List<AnimeItem>? = null,
+        @JsonProperty("special_list") val specialList: List<AnimeItem>? = null
+    )
+
+    data class SearchPageResponse(
+        @JsonProperty("success") val success: Boolean? = null,
+        @JsonProperty("page") val page: PageData? = null
+    )
+
+    data class PageData(
+        @JsonProperty("data") val data: List<AnimeItem>? = null
+    )
+
+    data class AnimeItem(
+        @JsonProperty("ID") val id: String? = null,
+        @JsonProperty("type") val type: String? = null,
+        @JsonProperty("name") val name: String? = null,
+        @JsonProperty("poster") val poster: String? = null,
+        @JsonProperty("banner") val banner: String? = null
+    )
+
+    data class AnimeGetResponse(
+        @JsonProperty("success") val success: Boolean? = null,
+        @JsonProperty("data") val data: AnimeDetail? = null
+    )
+
+    data class AnimeDetail(
+        @JsonProperty("ID") val id: String? = null,
+        @JsonProperty("type") val type: String? = null,
+        @JsonProperty("name") val name: String? = null,
+        @JsonProperty("poster") val poster: String? = null,
+        @JsonProperty("banner") val banner: String? = null,
+        @JsonProperty("details_banner") val detailsBanner: String? = null,
+        @JsonProperty("overview") val overview: String? = null,
+        @JsonProperty("release_year") val releaseYear: String? = null,
+        @JsonProperty("genre") val genre: List<GenreItem>? = null,
+        @JsonProperty("seasons") val seasons: List<SeasonItem>? = null
+    )
+
+    data class GenreItem(
+        @JsonProperty("name") val name: String? = null
+    )
+
+    data class SeasonItem(
+        @JsonProperty("ID") val id: String? = null,
+        @JsonProperty("name") val name: String? = null,
+        @JsonProperty("number") val number: Int? = null,
+        @JsonProperty("episodes") val episodes: List<EpisodeItem>? = null
+    )
+
+    data class EpisodeItem(
+        @JsonProperty("ID") val id: String? = null,
+        @JsonProperty("name") val name: String? = null,
+        @JsonProperty("number") val number: Int? = null,
+        @JsonProperty("overview") val overview: String? = null,
+        @JsonProperty("banner_link") val bannerLink: String? = null
+    )
 }
