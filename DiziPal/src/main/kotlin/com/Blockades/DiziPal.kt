@@ -1,6 +1,6 @@
 // ! Bu araç @keyiflerolsun tarafından | @KekikAkademi için yazılmıştır.
 
-package com.personalrepo.dizipal
+package com.Blockades
 
 import android.annotation.SuppressLint
 import android.content.Context
