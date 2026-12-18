@@ -9,7 +9,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 class DiziPal : MainAPI() {
-    override var mainUrl              = "https://dizipalorjinal31.com"
+    override var mainUrl              = "https://dizipalorjinal32.com"
     override var name                 = "DiziPalOrg"
     override val hasMainPage          = true
     override var lang                 = "tr"
