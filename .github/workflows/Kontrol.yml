@@ -1,8 +1,8 @@
 name: Domain Değişiklik Kontrolü
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 on:
   workflow_dispatch:
@@ -12,93 +12,56 @@ on:
 jobs:
   DomainKontrol:
     runs-on: ubuntu-latest
-
+    env:
+      REPO_OWNER: ${{ github.repository_owner }}
+      REPO_NAME: ${{ github.event.repository.name }}
     permissions:
       contents: write
-      actions: write
-
+      pull-requests: write
     steps:
-      - name: Depoyu Çek
+      - name: Depo Kontrolü
         uses: actions/checkout@v4
         with:
+          token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
-          ref: ${{ github.ref_name }}
 
-      - name: Python Kur
+      - name: Python 3.11.8 Yükle
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11.8'
+          cache: 'pip'
 
       - name: Python Sürümünü Göster
-        run: python --version
+        run: python -c "import sys; print(sys.version)"
 
       - name: Gereksinimleri Yükle
         run: |
           python -m pip install --upgrade pip
-          pip install setuptools wheel cloudscraper pycryptodome
+          pip install -U setuptools wheel cloudscraper pycryptodome
 
       - name: Betiği Çalıştır
-        run: python KONTROL.py
+        run: python DomainCheck.py
 
-      # 🔧 Değişiklik tespiti daha sağlam + değişen dosyalar loglanıyor
-      - name: Commit ve Push
-        id: commit
+      - name: Değişiklik Kontrolü
+        id: degisiklik_kontrol
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "degisiklik=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "degisiklik=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Değişiklikleri Commit ve Push Et
+        if: steps.degisiklik_kontrol.outputs.degisiklik == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git add -A
+          git commit -m "🤖 Domain Update" \
+                     -m "🤖 Automatic domain updates have been applied."
 
-          CHANGED_FILES=$(git diff --cached --name-only)
-          if [ -z "$CHANGED_FILES" ]; then
-            echo "Değişiklik yok"
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          echo "Değişen dosyalar:"
-          echo "$CHANGED_FILES"
-
-          git commit -m "🤖 Domain Update" -m "Automatic domain update"
-
-          for i in 1 2 3 4 5; do
-            if git push origin HEAD:"${GITHUB_REF_NAME}"; then
-              echo "changed=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "Push başarısız, rebase edilip tekrar deneniyor ($i)..."
-            git pull --rebase origin "${GITHUB_REF_NAME}"
-            sleep $((i * 2))
-          done
-
-          echo "Push, tekrar denemelere rağmen başarısız oldu"
-          exit 1
-
-      # 🔧 PAT_TOKEN yoksa workflow DURMAZ; sadece uyarı verir
-      - name: Token Kontrolü
-        if: steps.commit.outputs.changed == 'true'
-        id: tokencheck
-        env:
-          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
-        run: |
-          if [ -z "${PAT_TOKEN}" ]; then
-            echo "::warning::PAT_TOKEN tanımlı değil. GITHUB_TOKEN ile devam edilecek."
-            echo "has_token=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_token=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      # 🔧 PAT_TOKEN varsa onu, yoksa GITHUB_TOKEN'ı kullan (fallback)
-      # 🔧 GITHUB_TOKEN da workflow_dispatch tetikleyebilir (actions:write izniyle)
-      - name: build.yml Tetikle
-        if: steps.commit.outputs.changed == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
-        run: |
-          echo "build.yml tetikleniyor (ref: ${{ github.ref_name }})..."
-          gh workflow run build.yml \
-            --repo "${{ github.repository }}" \
-            --ref "${{ github.ref_name }}"
-          echo "Tetikleme başarılı."
-          sleep 3
-          gh run list --repo "${{ github.repository }}" --workflow=build.yml --limit=3
+          # Uzak dalı dinamik olarak algıla (master/main fark etmez)
+          BRANCH="${GITHUB_REF_NAME:-master}"
+          git pull --rebase origin "$BRANCH"
+          git push origin "HEAD:$BRANCH"
