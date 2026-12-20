@@ -463,7 +463,7 @@ class Dizipal : MainAPI() {
     )
 
     companion object {
-        const val BASE_URL = "https://dizipal1607.com"
+        const val BASE_URL = "https://dizipal1608.com"
         private const val HTTP_TIMEOUT_S = 15L
         private const val CF_FAILED_MESSAGE =
             "DiziPal: site bu ağda hem uygulamayı hem tarayıcıyı engelliyor (Cloudflare). " +
