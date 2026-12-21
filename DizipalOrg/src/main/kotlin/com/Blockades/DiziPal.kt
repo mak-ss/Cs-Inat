@@ -23,12 +23,12 @@ override val mainPage = mainPageOf(
     "${mainUrl}/populer"            to "Popüler",
     "${mainUrl}/platform/netflix"   to "Netflix",
     "${mainUrl}/platform/exxen"     to "Exxen",
-    "${mainUrl}/platform/amazon-prime-video" to "Amazon Prime",
+    "${mainUrl}/platform/prime-video" to "Amazon Prime",
     "${mainUrl}/platform/disney-plus" to "Disney+",
     "${mainUrl}/platform/hbo-max"   to "HBO Max",
-    "${mainUrl}/platform/apple-tv-plus" to "Apple TV+",
-    "${mainUrl}/platform/blutv"     to "BluTV",
-    "${mainUrl}/platform/mubi"      to "Mubi",
+    "${mainUrl}/platform/apple-tv" to "Apple TV+",
+    "${mainUrl}/platform/hbo-max"     to "BluTV",
+    "${mainUrl}/platform/hulu"      to "Mubi",
 )
 
 override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
