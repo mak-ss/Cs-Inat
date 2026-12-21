@@ -9,7 +9,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 class Dizipal : MainAPI() {
-    override var mainUrl = "https://ddizipal.biz"
+    override var mainUrl = "https://ddizipal2.fit"
     override var name = "DiziPALOrijinal"
     override val hasMainPage = true
     override var lang = "tr"
@@ -26,7 +26,8 @@ class Dizipal : MainAPI() {
         "$mainUrl/animes"                to "Animeler",
         "$mainUrl/platform/exxen"        to "Exxen",
         "$mainUrl/platform/blutv"        to "BluTV",
-        "$mainUrl/platform/gain"         to "GAIN",
+        "$mainUrl/yerli-turk-dizileri"         to "Yerli Diziler",
+        "$mainUrl/yerli-turk-filmleri"         to "Yerli Filmler",
         "$mainUrl/platform/tod"          to "TOD",
         "$mainUrl/platform/tabii"        to "Tabii",
         "$mainUrl/platform/netflix"      to "Netflix",
