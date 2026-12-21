@@ -7,9 +7,30 @@ concurrency:
   group: "build"
   cancel-in-progress: true
 
-# 🔧 Sadece workflow_dispatch: DomainKontrol zaten tetikliyor.
-# 🔧 push ile tetiklemek PAT_TOKEN kullanıldığında çift build'e yol açıyordu.
+# 🔧 push ile her değişiklikte otomatik build
+# 🔧 builds branch'i hariç tutuldu (çift build önlenir)
+# 🔧 workflow_dispatch manuel tetikleme için korundu
 on:
+  push:
+    branches:
+      - main
+      - master
+      - '!builds'
+    paths:
+      - '**/*.cs3'
+      - '**/*.java'
+      - '**/*.kt'
+      - '**/*.gradle'
+      - '**/*.gradle.kts'
+      - 'gradle.properties'
+      - 'settings.gradle'
+      - 'settings.gradle.kts'
+      - 'build.gradle'
+      - 'build.gradle.kts'
+      - '**/AndroidManifest.xml'
+      - '**/res/**'
+      - '**/assets/**'
+      - '**/libs/**'
   workflow_dispatch:
 
 jobs:
