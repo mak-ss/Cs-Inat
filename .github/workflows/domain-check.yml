@@ -1,0 +1,79 @@
+name: Domain Değişiklik Kontrolü
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '25 */6 * * *'
+
+jobs:
+  DomainKontrol:
+    runs-on: ubuntu-24.04          # 3.11.8 bu runner'da mevcut
+    env:
+      REPO_OWNER: ${{ github.repository_owner }}
+      REPO_NAME: ${{ github.event.repository.name }}
+      REPO_ROOT: ${{ github.workspace }}   # DomainCheck.py bunu kullanır
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Depo Kontrolü
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Python 3.11.8 Yükle
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.8'
+          # cache: 'pip' KALDIRILDI — requirements.txt/pyproject.toml yok
+
+      - name: Python Sürümünü Göster
+        run: python -c "import sys; print(sys.version)"
+
+      - name: Betik Dosyasını Doğrula
+        run: |
+          if [ ! -f DomainCheck.py ]; then
+            echo "HATA: DomainCheck.py depo kökünde bulunamadı!"
+            ls -la
+            exit 1
+          fi
+          echo "DomainCheck.py bulundu: $(wc -l < DomainCheck.py) satır"
+
+      - name: Gereksinimleri Yükle
+        run: |
+          python -m pip install --upgrade pip
+          pip install -U setuptools wheel cloudscraper pycryptodome
+
+      - name: Betiği Çalıştır
+        run: python DomainCheck.py
+
+      - name: Değişiklik Kontrolü
+        id: degisiklik_kontrol
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "degisiklik=true" >> "$GITHUB_OUTPUT"
+            echo "Değişiklikler:"
+            git status --short
+          else
+            echo "degisiklik=false" >> "$GITHUB_OUTPUT"
+            echo "Değişiklik yok."
+          fi
+
+      - name: Değişiklikleri Commit ve Push Et
+        if: steps.degisiklik_kontrol.outputs.degisiklik == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+          git commit -m "🤖 Domain Update" \
+                     -m "🤖 Automatic domain updates have been applied."
+
+          BRANCH="${GITHUB_REF_NAME:-master}"
+          git pull --rebase origin "$BRANCH"
+          git push origin "HEAD:$BRANCH"
