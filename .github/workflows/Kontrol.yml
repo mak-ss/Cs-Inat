@@ -11,7 +11,7 @@ on:
 
 jobs:
   DomainKontrol:
-    runs-on: ubuntu-24.04          # ← 26.04 sorununu önler
+    runs-on: ubuntu-24.04
     env:
       REPO_OWNER: ${{ github.repository_owner }}
       REPO_NAME: ${{ github.event.repository.name }}
@@ -29,7 +29,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11.8'
-          cache: 'pip'
 
       - name: Python Sürümünü Göster
         run: python -c "import sys; print(sys.version)"
