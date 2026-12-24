@@ -17,7 +17,7 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 class DiziFilm : MainAPI() {
-    override var mainUrl = "https://dizifilmizle.to"
+    override var mainUrl = "https://dizifilmizle.cc"
     override var name = "DiziFilm"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
     override var lang = "tr"
