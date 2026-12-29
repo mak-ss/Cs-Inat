@@ -10,7 +10,7 @@ import org.json.JSONObject
 import java.net.URLEncoder
 
 class DiziBol : MainAPI() {
-    override var mainUrl = "https://dizibol.org"
+    override var mainUrl = "https://dizibol.live"
     override var name = "DiziBol"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
     override var lang = "tr"
