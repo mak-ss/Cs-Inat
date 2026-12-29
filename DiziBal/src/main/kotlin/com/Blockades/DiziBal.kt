@@ -50,7 +50,7 @@ import org.jsoup.nodes.Element
  * türetilir. s.php origin kilidi ister: Referer bölüm sayfasıdır.
  */
 class DiziBal : MainAPI() {
-    override var mainUrl = "https://dizibal.org"
+    override var mainUrl = "https://dizibal.icu"
     override var name = "DiziBal"
     override var lang = "tr"
     override val hasMainPage = true
