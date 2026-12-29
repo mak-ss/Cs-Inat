@@ -6,7 +6,7 @@ import com.lagradost.cloudstream3.utils.*
 import org.jsoup.nodes.Element
 
 class DMax : MainAPI() {
-    override var mainUrl              = "https://www.wbd.com"
+    override var mainUrl              = "https://www.skydance.com"
     override var name                 = "DMax"
     override val hasMainPage          = true
     override var lang                 = "tr"
